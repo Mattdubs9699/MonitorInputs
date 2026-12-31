@@ -33,7 +33,7 @@ def check():
         print("FAIL  no access to /dev/i2c-*: load i2c-dev and join the i2c group (see README)")
     try:
         out = subprocess.run(["ddcutil", "detect", "--terse"], capture_output=True,
-                             text=True, timeout=30).stdout
+                             encoding="utf-8", errors="replace", timeout=30).stdout
     except subprocess.TimeoutExpired:
         out = ""
     count = len(re.findall(r"^Display \d+", out, re.M))
@@ -121,15 +121,21 @@ def proc(pid, name):
 
 
 def deck_apps(ballista, cgroup):
-    """Programs started from the deck. Stopping the service would close them too."""
+    """Programs started from the deck. Stopping the service would close them too.
+
+    Left out: plugins, GTK's image loaders (glycin, run through bwrap; a bare
+    bwrap can be a Flatpak app), our own ddcutil calls and dead processes.
+    """
     root = "/sys/fs/cgroup" + cgroup.strip().rpartition("::")[2]
     apps = []
     with open(root + "/cgroup.procs") as f:
         pids = [int(p) for p in f.read().split()]
     for pid in pids:
         try:
-            if pid not in (ballista, os.getpid()) and DATA not in proc(pid, "cmdline"):
-                apps.append(proc(pid, "comm").strip())
+            command, name = proc(pid, "cmdline"), proc(pid, "comm").strip()
+            if (pid not in (ballista, os.getpid()) and command and name != "ddcutil"
+                    and DATA not in command and "glycin" not in command):
+                apps.append(name)
         except OSError:
             pass
     return apps
@@ -143,7 +149,11 @@ def restart_with_folder(ballista):
     if re.search(r"/ballista\.service\s*$", cgroup):
         # systemd stops everything in the service, this script included, so
         # carry on outside it.
-        apps = deck_apps(ballista, cgroup)
+        for _ in range(6):              # a plugin's short-lived helper is no app
+            apps = deck_apps(ballista, cgroup)
+            if not apps:
+                break
+            time.sleep(0.5)
         if apps:
             sys.exit(f"First close|{apps[0]}")
         r = subprocess.run(["systemd-run", "--user", "--collect", "--quiet",

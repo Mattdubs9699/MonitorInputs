@@ -31,6 +31,8 @@ STATE = os.path.join(os.environ.get("BALLISTA_DATA_DIR", "/nonexistent"), "last_
 # Re-read on every scan, so pressing a monitor's name key applies an edit.
 IN_USE = os.path.join(os.path.dirname(STATE), "inputs_in_use.json")
 RESCAN = 5              # seconds; skip automatic rescans closer together than this
+PROFILES = os.path.normpath(os.path.join(os.path.dirname(STATE), "../../profiles.json"))
+TICK = 1                # seconds between looks at PROFILES while the page is open
 POLL = 3                # seconds between re-reads just after the page is used...
 POLL_IDLE = 30          # ...and once it has sat open for ACTIVE seconds
 ACTIVE = 60
@@ -50,8 +52,9 @@ def emit(**event):
 def run(*cmd):
     """Returns (ok, stdout). stdin/stdout are our protocol, so never inherit them."""
     try:
+        # Some monitors (Alienware AW2725DM) make ddcutil print stray non-UTF-8 bytes.
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, timeout=20)
+                           encoding="utf-8", errors="replace", timeout=20)
     except (OSError, subprocess.TimeoutExpired) as e:
         log(cmd[0], "failed:", e)
         return False, ""
@@ -154,7 +157,7 @@ def wayland_screens():
                     return
                 yield obj, word & 0xFFFF, body
 
-        string = lambda b, at: b[at + 4:at + 3 + struct.unpack_from("=I", b, at)[0]].decode()
+        string = lambda b, at: b[at + 4:at + 3 + struct.unpack_from("=I", b, at)[0]].decode(errors="replace")
         send(1, 1, struct.pack("=I", 2))                        # get_registry
         outputs, manager = [], None
         for obj, op, body in events(3):
@@ -511,6 +514,12 @@ class Plugin:
         for slot, (size, role, index) in slots.items():
             if only not in (None, slot):
                 continue
+            # Ballista lets some plugins (Discord, for one) keep drawing on a key
+            # position after their page was left, and saves the result into our
+            # key. Clear that first; on a clean key these change nothing.
+            emit(event="set_media", slot=slot, media_path="")
+            for position in ("top", "center", "bottom"):
+                emit(event="set_label", slot=slot, text="", position=position)
             buf = io.BytesIO()
             image = (render_setup(size, self.status) if role == "Monitors" else
                      render_rescan(size, self.scanning) if role == "Rescan" else
@@ -520,19 +529,29 @@ class Plugin:
                  data=base64.b64encode(buf.getvalue()).decode())
 
     def work(self):
-        used = time.monotonic()
+        used = polled = time.monotonic()
+        saved = None                    # when PROFILES was last written
         while True:
             with self.lock:
                 visible = any(role in GENERATED for _, role, _ in self.slots.values())
-            recent = time.monotonic() - used < ACTIVE
             try:
-                job, slot, m = self.jobs.get(
-                    timeout=(POLL if recent else POLL_IDLE) if visible else None)
+                job, slot, m = self.jobs.get(timeout=TICK if visible else None)
                 used = time.monotonic()
             except queue.Empty:
-                job = "poll"
+                job, now = None, time.monotonic()
+                try:
+                    written = os.stat(PROFILES).st_mtime_ns
+                except OSError:
+                    written = None
+                if written != saved:    # maybe another plugin drew on our keys
+                    saved = written
+                    self.draw()
+                if now - polled >= (POLL if now - used < ACTIVE else POLL_IDLE):
+                    job, polled = "poll", now
             try:
-                if job == "poll":
+                if job is None:
+                    pass
+                elif job == "poll":
                     if self.monitors.poll():
                         self.draw()
                 elif job == "scan":
@@ -620,6 +639,7 @@ class Plugin:
             elif role in ("Rescan", "Name"):
                 if self.scanning:
                     return
+                self.scanning = True    # the worker clears it when done
                 self.jobs.put(("scan", slot, None))
             elif m:
                 self.jobs.put(("next", slot, m))

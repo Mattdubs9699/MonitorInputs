@@ -1,4 +1,4 @@
-# Monitor Inputs for Ballista (test build 1.6.0)
+# Monitor Inputs for Ballista (test build 1.6.2)
 
 Switch monitor inputs from a Stream Deck. A **Monitors** button opens a page
 with one column per detected monitor: maker, location and current input on top,

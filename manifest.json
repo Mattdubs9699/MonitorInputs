@@ -1,7 +1,7 @@
 {
   "id": "com_mattdubs9699_MonitorInputs",
   "name": "Monitor Inputs",
-  "version": "1.6.0",
+  "version": "1.6.2",
   "author": "Mattdubs9699",
   "runtime": "ballista",
   "min_ballista_version": "0.3.0",
