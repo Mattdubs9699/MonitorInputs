@@ -1,4 +1,6 @@
-# Monitor Inputs for Ballista (test build 1.6.2)
+# Monitor Inputs for Ballista
+
+**Plugin version:** 1.6.2 (test build) · **Ballista:** runs on 0.6.0
 
 Switch monitor inputs from a Stream Deck. A **Monitors** button opens a page
 with one column per detected monitor: maker, location and current input on top,
@@ -16,8 +18,11 @@ monitors. They are not photos, and Ballista's Back key may look different.*
 
 ## Tested on
 
-- **Fully, with real monitors:** Ballista 0.5.2, a Stream Deck XL, KDE Plasma
-  on Wayland, and three monitors (2x Acer KA242Y, 1x KTC H32S17).
+- **With real monitors:** a Stream Deck XL, KDE Plasma on Wayland, and three
+  monitors (2x Acer KA242Y, 1x KTC H32S17).
+  - Ballista 0.5.2: full test, using earlier plugin versions.
+  - Ballista 0.6.0: plugin 1.6.2 starts and finds all three monitors. The full
+    test has not been repeated yet.
 - **Monitor locations only, with virtual screens:** GNOME 51, Sway and labwc on
   Wayland; XFCE, Cinnamon, MATE and LXQt on X11. Input switching still needs
   testing there.
@@ -28,7 +33,7 @@ monitors. They are not photos, and Ballista's Back key may look different.*
 
 ## You need
 
-- Linux with Ballista 0.3.0 or newer
+- Linux with Ballista 0.3.0 or newer (tested on 0.5.2 and 0.6.0 only)
 - A Stream Deck with keys and screens (not the Pedal). Back uses the first
   column, so a Mini fits 2 monitors, a + or Neo 3, an MK.2 or Original 4, and
   an XL 7
@@ -64,8 +69,10 @@ If something doesn't work, check the requirements:
 
     python3 ~/.local/share/ballista/plugins/com_mattdubs9699_MonitorInputs/setup-page --check
 
-**Updating from an older version?** The old Monitors folder keeps working but
-has no Rescan key. Delete it, drag **Monitors** on again and press it.
+**Updating?** Install the new zip over the old version. Don't uninstall first,
+as that deletes the plugin's settings. Folders made before 1.6.0 keep working
+but have no Rescan key. To get it, delete the folder key, drag **Monitors** on
+again and press it.
 
 ## Good to know
 
