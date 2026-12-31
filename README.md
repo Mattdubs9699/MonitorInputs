@@ -20,9 +20,8 @@ monitors. They are not photos, and Ballista's Back key may look different.*
 
 - **With real monitors:** a Stream Deck XL, KDE Plasma on Wayland, and three
   monitors (2x Acer KA242Y, 1x KTC H32S17).
-  - Ballista 0.5.2: full test, using earlier plugin versions.
-  - Ballista 0.6.0: plugin 1.6.2 starts and finds all three monitors. The full
-    test has not been repeated yet.
+  - Ballista 0.6.0: tested with plugin 1.6.2, including Next, Rescan and Back.
+  - Ballista 0.5.2: tested with earlier plugin versions.
 - **Monitor locations only, with virtual screens:** GNOME 51, Sway and labwc on
   Wayland; XFCE, Cinnamon, MATE and LXQt on X11. Input switching still needs
   testing there.
