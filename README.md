@@ -1,4 +1,4 @@
-# Monitor Inputs for Ballista (test build 1.4.0)
+# Monitor Inputs for Ballista (test build 1.5.0)
 
 Switch monitor inputs from a Stream Deck. A **Monitors** button opens a page
 with one column per detected monitor: maker, location and current input on top,
@@ -48,15 +48,24 @@ monitors. They are not photos, and Ballista's Back key may look different.*
 1. Download the zip from the
    [latest release](https://github.com/Mattdubs9699/MonitorInputs/releases). In
    Ballista's store, choose **Install Local > Install from ZIP** and pick it.
-2. Check the requirements:
+2. Drag **Monitors** onto any free key.
+3. Press that key on the deck once. Ballista closes and comes back by itself
+   within a few seconds, and the key is now a folder.
+4. Press it again to open it. Back, the monitors and their inputs are already
+   in place. There is nothing to add inside the folder.
 
-       python3 ~/.local/share/ballista/plugins/com_mattdubs9699_MonitorInputs/setup-page --check
+The restart is needed because Ballista only reads its profiles when it starts.
+Your profile is backed up first, next to `profiles.json`.
 
-3. Quit Ballista from its tray icon, then run the same command without
-   `--check`. It backs up your profile and puts the Monitors button on a free
-   key. Use `--key N` to choose the key (1 = top left) or `--profile NAME` to
-   choose the profile.
-4. Start Ballista.
+If the key says **First close** and an app's name, that app was started from
+the deck and would be closed by the restart. Close it and press again.
+
+If something doesn't work, check the requirements:
+
+    python3 ~/.local/share/ballista/plugins/com_mattdubs9699_MonitorInputs/setup-page --check
+
+**Coming from 1.4.0?** An existing Monitors folder keeps working. Loose
+**Monitor Name** and **Next Input** keys can be deleted.
 
 ## Good to know
 

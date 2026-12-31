@@ -1,17 +1,18 @@
 #!/usr/bin/python3
-"""Add the Monitors page to a Ballista profile. Run with --help for options.
+"""Turns "Monitors" keys into Ballista folders with every monitor's keys inside.
 
-Ballista must be closed: it rewrites profiles.json while it runs.
+The plugin runs this on the key's first press. Ballista only reads its
+profiles at startup and rewrites them while running, so it is restarted.
+Run with --check to test the requirements without changing anything.
 """
-import argparse, copy, glob, json, os, re, shutil, subprocess, sys, time, uuid
+import argparse, copy, glob, json, os, re, shutil, signal, subprocess, sys, time, uuid
 
 ID = "com_mattdubs9699_MonitorInputs"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "ballista")
-GRIDS = {"StreamDeckXL": (4, 8), "StreamDeckPlusXL": (4, 9),
-         "StreamDeckMK2": (3, 5), "StreamDeckOriginal": (3, 5),
-         "StreamDeckPlus": (2, 4), "StreamDeckNeo": (2, 4),
-         "StreamDeckMini": (2, 3), "StreamDeckStudio": (2, 16)}
+GRIDS = {"StreamDeckXL": 8, "StreamDeckPlusXL": 9, "StreamDeckMK2": 5, "StreamDeckOriginal": 5,
+         "StreamDeckPlus": 4, "StreamDeckNeo": 4, "StreamDeckMini": 3,
+         "StreamDeckStudio": 16}        # key columns; the Pedal has no screens
 CORE = ("com.ballista.core", "Ballista")
 
 
@@ -65,77 +66,138 @@ def key(plugin, action_id, action_name, settings=None, **look):
                 raw_settings=settings or {})
 
 
-def pick_profile(store, name):
-    usable = [p for p in store["profiles"] if p["device_kind"] in GRIDS]
-    active = set(store.get("active_by_device", {}).values())
-    found = [p for p in usable if (p["name"] == name if name else p["id"] in active)]
-    if len(found) > 1 and name:
-        found = [p for p in found if p["id"] in active] or found
-    if len(found) == 1:
-        return found[0]
-    names = ", ".join(sorted({f'"{p["name"]}" ({p["device_kind"]})' for p in usable}))
-    sys.exit(f"Could not pick one profile. Use --profile NAME. Usable: {names or 'none'}.")
+def convert(store):
+    """Turn every "Monitors" key into a folder with its content. Returns how many."""
+    done = 0
+    for prof in store["profiles"]:
+        if prof["device_kind"] not in GRIDS:
+            continue
+        cols = GRIDS[prof["device_kind"]]
+        folders = prof.setdefault("folders", {})
+        extra = [p for pages in prof.get("folder_extra_pages", {}).values() for p in pages]
+        for page in [*prof["pages"], *folders.values(), *extra]:
+            for slot, old in page["keys"].items():
+                if old["action_id"] != f"{ID}::Monitors":
+                    continue
+                keys = {"0": key(CORE, "ballista.folder_back", "Back", title="Back")}
+                for row, (role, name) in enumerate((("Name", "Monitor Name"), ("Next", "Next Input"))):
+                    for col in range(1, cols):
+                        keys[str(row * cols + col)] = key((ID, "Monitor Inputs"), f"{ID}::{role}", name)
+                fid = str(uuid.uuid4())
+                folders[fid] = dict(id=0, name="Monitors", keys=keys, dial_actions={},
+                                    touchscreen_action=None)
+                page["keys"][slot] = key(
+                    CORE, "ballista.folder", "Folder", {"folder_id": fid, "folder_name": "Monitors"},
+                    title="Monitors", icon_path=os.path.join(HERE, "assets/icon.png"),
+                    icon_scale=80, custom_icon_override=True)
+                done += 1
+    return done
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Add a Monitors page to your Ballista profile.")
-    ap.add_argument("--check", action="store_true", help="only check requirements, change nothing")
-    ap.add_argument("--key", type=int, metavar="N",
-                    help="key for the Monitors button, 1 = top left (default: a free key, bottom row first)")
-    ap.add_argument("--profile", metavar="NAME", help="profile to change (default: the active one)")
-    args = ap.parse_args()
-
-    healthy = check()
-    if args.check:
-        sys.exit(0 if healthy else 1)
-    if subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "ballista"],
-                      stdout=subprocess.DEVNULL).returncode == 0:
-        sys.exit("Ballista is running. Quit it from its tray icon, then run this again.")
-
+def edit_profiles():
     path = os.path.join(DATA, "profiles.json")
-    try:
-        with open(path) as f:
-            store = json.load(f)
-    except FileNotFoundError:
-        sys.exit(f"{path} not found. Start Ballista once first.")
-    prof = pick_profile(store, args.profile)
-    rows, cols = GRIDS[prof["device_kind"]]
-    if any(k["plugin_id"] == ID for p in prof.get("folders", {}).values()
-           for k in p["keys"].values()):
-        sys.exit(f'Profile "{prof["name"]}" already has a Monitors page.')
-
-    page = prof["pages"][0]
-    if args.key is None:
-        order = [r * cols + c for r in reversed(range(rows)) for c in range(cols)]
-        slot = next((k for k in order if str(k) not in page["keys"]), None)
-        if slot is None:
-            sys.exit("The first page has no free key. Clear one in Ballista first.")
-    else:
-        slot = args.key - 1
-        if not 0 <= slot < rows * cols:
-            sys.exit(f"--key must be 1 to {rows * cols} on this deck.")
-        if str(slot) in page["keys"]:
-            sys.exit(f"Key {args.key} is already used. Clear it in Ballista or pick another.")
-
-    keys = {"0": key(CORE, "ballista.folder_back", "Back", title="Back")}
-    for row, (role, name) in enumerate((("Name", "Monitor Name"), ("Next", "Next Input"))):
-        for col in range(1, cols):
-            keys[str(row * cols + col)] = key((ID, "Monitor Inputs"), f"{ID}::{role}", name)
-    fid = str(uuid.uuid4())
-    prof.setdefault("folders", {})[fid] = dict(id=0, name="Monitors", keys=keys,
-                                               dial_actions={}, touchscreen_action=None)
-    page["keys"][str(slot)] = key(
-        CORE, "ballista.folder", "Folder", {"folder_id": fid, "folder_name": "Monitors"},
-        title="Monitors", icon_path=os.path.join(HERE, "assets/icon.png"), icon_scale=80,
-        custom_icon_override=True)
-
-    backup = f"{path}.bak-monitors-{time.strftime('%Y%m%d-%H%M%S')}"
-    shutil.copy2(path, backup)
+    with open(path) as f:
+        store = json.load(f)
+    if not convert(store):
+        return
+    shutil.copy2(path, f"{path}.bak-monitors-{time.strftime('%Y%m%d-%H%M%S')}")
     with open(path + ".tmp", "w") as f:
         json.dump(store, f, indent=2)
     os.replace(path + ".tmp", path)
-    print(f'Added the Monitors button to key {slot + 1} of page 1, profile "{prof["name"]}".')
-    print(f"Backup: {backup}\nStart Ballista again to use it.")
+
+
+def alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def proc(pid, name):
+    with open(f"/proc/{pid}/{name}", "rb") as f:
+        return f.read().decode(errors="replace")
+
+
+def deck_apps(ballista, cgroup):
+    """Programs started from the deck. Stopping the service would close them too."""
+    root = "/sys/fs/cgroup" + cgroup.strip().rpartition("::")[2]
+    apps = []
+    with open(root + "/cgroup.procs") as f:
+        pids = [int(p) for p in f.read().split()]
+    for pid in pids:
+        try:
+            if pid not in (ballista, os.getpid()) and DATA not in proc(pid, "cmdline"):
+                apps.append(proc(pid, "comm").strip())
+        except OSError:
+            pass
+    return apps
+
+
+def restart_with_folder(ballista):
+    """Quit Ballista, edit its profiles, start it again. Prints only problems."""
+    if proc(ballista, "comm").strip() != "ballista":
+        sys.exit("Setup failed,|see log")
+    cgroup = proc(ballista, "cgroup")
+    if re.search(r"/ballista\.service\s*$", cgroup):
+        # systemd stops everything in the service, this script included, so
+        # carry on outside it.
+        apps = deck_apps(ballista, cgroup)
+        if apps:
+            sys.exit(f"First close|{apps[0]}")
+        r = subprocess.run(["systemd-run", "--user", "--collect", "--quiet",
+                            f"--setenv=XDG_DATA_HOME={os.path.dirname(DATA)}",
+                            sys.executable, os.path.abspath(__file__), "--convert-service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode:
+            sys.exit("Setup failed,|see log")
+        return
+    command = proc(ballista, "cmdline").split("\0")[0]
+    command = shutil.which(command) or command
+    if not os.access(command, os.X_OK):
+        sys.exit("Setup failed,|see log")
+    os.kill(ballista, signal.SIGTERM)
+    for _ in range(150):
+        if not alive(ballista):
+            break
+        time.sleep(0.1)
+    else:
+        sys.exit("Ballista did|not quit")
+    try:
+        edit_profiles()
+    finally:                            # whatever happened, bring Ballista back
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BALLISTA_")}
+        subprocess.Popen([command, "--background"], env=env, cwd=os.path.expanduser("~"),
+                         start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def restart_service():
+    subprocess.run(["systemctl", "--user", "stop", "ballista.service"], check=True)
+    try:
+        edit_profiles()
+    finally:
+        subprocess.run(["systemctl", "--user", "start", "ballista.service"])
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Sets up the Monitors folder. The plugin runs this itself.")
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--check", action="store_true", help="check requirements, change nothing")
+    group.add_argument("--convert", type=int, metavar="PID", help=argparse.SUPPRESS)
+    group.add_argument("--convert-service", action="store_true", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    if args.check:
+        sys.exit(0 if check() else 1)
+    if args.convert_service:
+        restart_service()
+    else:
+        try:
+            restart_with_folder(args.convert)
+        except SystemExit as e:
+            if isinstance(e.code, str):
+                print(e.code, flush=True)
+            raise
 
 
 if __name__ == "__main__":

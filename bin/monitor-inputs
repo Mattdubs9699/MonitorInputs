@@ -4,13 +4,18 @@
 A key's grid column picks its monitor: column 0 is left for the folder's Back
 key, then monitors follow in reading order (top to bottom, left to right) as
 arranged in the desktop's display settings. Columns without a monitor stay blank.
+
+Ballista only offers the user one action, "Monitors". Plugins cannot create
+folders, so its first press runs setup-page, which turns the key into a real
+Ballista folder already holding the Name and Next keys below.
 """
 import base64, glob, io, json, os, queue, re, socket, struct, subprocess, sys, threading, time
 
 from PIL import Image, ImageDraw, ImageFont
 
 PLUGIN = "com_mattdubs9699_MonitorInputs"
-ACTIONS = {"Name": "Monitor Name", "Next": "Next Input"}
+ACTIONS = {"Monitors": "Monitors"}       # listed in Ballista
+GENERATED = ("Name", "Next")            # only ever placed by setup-page
 # Short names for common makers; others are looked up in PNP_IDS.
 VENDORS = {"SKG": "KTC", "ACR": "Acer", "DEL": "Dell", "GSM": "LG", "SAM": "Samsung",
            "AUS": "ASUS", "ACI": "ASUS", "BNQ": "BenQ", "HPN": "HP", "HWP": "HP",
@@ -451,8 +456,24 @@ def render(size, role, m, scanning):
     return img.resize((size, size), Image.LANCZOS)
 
 
+def render_setup(size, status):
+    n = size * 4
+    u = n / 96
+    img = Image.new("RGB", (n, n), "#000000")
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([27 * u, 8 * u, 69 * u, 36 * u], 4 * u, outline="#4da3ff", width=round(3 * u))
+    d.line([48 * u, 36 * u, 48 * u, 43 * u], fill="#4da3ff", width=round(4 * u))
+    d.line([38 * u, 44 * u, 58 * u, 44 * u], fill="#4da3ff", width=round(3 * u))
+    fit(d, (48 * u, 59 * u), "Monitors", round(16 * u), 90 * u, "#ffffff")
+    for i, line in enumerate(status):
+        fit(d, (48 * u, (75 + 13 * i) * u), line, round(12 * u), 92 * u, "#a0a0a0")
+    return img.resize((size, size), Image.LANCZOS)
+
+
 class Plugin:
     def __init__(self):
+        self.status = ("Press to", "set up")
+        self.setup = None               # the running setup-page process
         self.slots = {}                 # slot -> (key size, role, monitor index)
         self.lock = threading.Lock()
         self.monitors, self.jobs = Monitors(), queue.Queue()
@@ -469,7 +490,9 @@ class Plugin:
             if only not in (None, slot):
                 continue
             buf = io.BytesIO()
-            render(size, role, self.monitor(index), not self.monitors.scanned).save(buf, "PNG")
+            image = (render_setup(size, self.status) if role == "Monitors" else
+                     render(size, role, self.monitor(index), not self.monitors.scanned))
+            image.save(buf, "PNG")
             emit(event="set_frame", slot=slot, format="png",
                  data=base64.b64encode(buf.getvalue()).decode())
 
@@ -477,7 +500,7 @@ class Plugin:
         used = time.monotonic()
         while True:
             with self.lock:
-                visible = bool(self.slots)
+                visible = any(role in GENERATED for _, role, _ in self.slots.values())
             recent = time.monotonic() - used < ACTIVE
             try:
                 job, slot, m = self.jobs.get(
@@ -503,6 +526,33 @@ class Plugin:
             except Exception as e:      # keep the worker alive whatever a monitor answers
                 log("worker error:", repr(e))
 
+    def create_folder(self):
+        """Hand over to setup-page, which has to restart Ballista."""
+        if self.setup and self.setup.poll() is None:
+            return
+        self.show("Setting up,", "please wait")
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        try:
+            self.setup = subprocess.Popen(
+                [sys.executable, os.path.join(here, "setup-page"), "--convert", str(os.getppid())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, start_new_session=True, cwd="/")
+        except OSError as e:
+            log("cannot start setup:", e)
+            self.show("Setup failed,", "see log")
+            return
+        threading.Thread(target=self.watch_setup, args=(self.setup,), daemon=True).start()
+
+    def watch_setup(self, process):
+        """On success Ballista (and this plugin) stops, so any line here is a problem."""
+        for line in process.stdout:
+            log("setup:", line.strip())
+            self.show(*line.strip().split("|")[:2])
+
+    def show(self, *status):
+        self.status = status
+        self.draw()
+
     def command(self, c):
         """Returns True when Ballista asks us to quit."""
         cmd, slot = c.get("cmd"), c.get("slot")
@@ -517,12 +567,13 @@ class Plugin:
         elif cmd == "create_action":
             key = re.search(r"key_(\d+)", slot or "")
             role = (c.get("action_id") or "").rpartition("::")[2]
-            if key and role in ACTIONS:
+            if key and (role in ACTIONS or role in GENERATED):
                 size = min(c.get("key_width") or 96, c.get("key_height") or 96)
                 with self.lock:
                     self.slots[slot] = (size, role, int(key[1]) % (c.get("cols") or 8) - 1)
                 self.draw(slot)
-                self.jobs.put(("scan", None, None))
+                if role in GENERATED:
+                    self.jobs.put(("scan", None, None))
         elif cmd == "destroy_action":
             with self.lock:
                 self.slots.pop(slot, None)
@@ -535,7 +586,9 @@ class Plugin:
         elif cmd == "key_event" and c.get("event") == "short_up" and slot in self.slots:
             _, role, index = self.slots[slot]
             m = self.monitor(index)
-            if role == "Name":
+            if role == "Monitors":
+                self.create_folder()
+            elif role == "Name":
                 self.jobs.put(("scan", slot, None))
             elif m:
                 self.jobs.put(("next", slot, m))

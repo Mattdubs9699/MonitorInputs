@@ -1,16 +1,26 @@
 {
   "id": "com_mattdubs9699_MonitorInputs",
   "name": "Monitor Inputs",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "Mattdubs9699",
   "runtime": "ballista",
   "min_ballista_version": "0.3.0",
   "entrypoint": "bin/monitor-inputs",
   "icon": "assets/icon.png",
   "description": "Cycle monitor inputs over DDC/CI, one key column per detected monitor.",
-  "surfaces": ["keys"],
+  "surfaces": [
+    "keys"
+  ],
   "actions": [
-    {"id": "com_mattdubs9699_MonitorInputs::Name", "name": "Monitor Name", "description": "Monitor for this column; press to rescan", "icon": "assets/icon.png", "surfaces": ["keys"], "show_labels": false},
-    {"id": "com_mattdubs9699_MonitorInputs::Next", "name": "Next Input", "description": "Cycle this column's monitor forward", "icon": "assets/icon.png", "surfaces": ["keys"], "show_labels": false}
+    {
+      "id": "com_mattdubs9699_MonitorInputs::Monitors",
+      "name": "Monitors",
+      "description": "Folder with every monitor and its inputs; press it once to set up",
+      "icon": "assets/icon.png",
+      "surfaces": [
+        "keys"
+      ],
+      "show_labels": false
+    }
   ]
 }
