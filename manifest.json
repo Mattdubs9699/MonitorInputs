@@ -1,25 +1,28 @@
 {
   "id": "com_mattdubs9699_MonitorInputs",
   "name": "Monitor Inputs",
-  "version": "1.6.2",
+  "version": "2.0.0",
   "author": "Mattdubs9699",
+  "license": "MIT",
   "runtime": "ballista",
   "min_ballista_version": "0.3.0",
-  "entrypoint": "bin/monitor-inputs",
+  "repository": "https://github.com/Mattdubs9699/MonitorInputs",
+  "entrypoint": {
+    "linux-x86_64": "bin/linux-x86_64/monitor-inputs"
+  },
   "icon": "assets/icon.png",
+  "thumbnail": "assets/thumbnail.png",
+  "short_description": "Switch every monitor's input from your Stream Deck.",
   "description": "Cycle monitor inputs over DDC/CI, one key column per detected monitor.",
-  "surfaces": [
-    "keys"
-  ],
+  "tags": ["Utility", "Monitor", "DDC/CI", "Native Rust"],
+  "surfaces": ["keys"],
   "actions": [
     {
       "id": "com_mattdubs9699_MonitorInputs::Monitors",
       "name": "Monitors",
       "description": "Folder with every monitor and its inputs; press it once to set up",
-      "icon": "assets/icon.png",
-      "surfaces": [
-        "keys"
-      ],
+      "icon": "video-display-symbolic",
+      "surfaces": ["keys"],
       "show_labels": false
     }
   ]
