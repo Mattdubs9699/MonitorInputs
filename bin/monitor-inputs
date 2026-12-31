@@ -1,0 +1,565 @@
+#!/usr/bin/python3
+"""Ballista native plugin: cycle monitor inputs over DDC/CI with ddcutil.
+
+A key's grid column picks its monitor: column 0 is left for the folder's Back
+key, then monitors follow in reading order (top to bottom, left to right) as
+arranged in the desktop's display settings. Columns without a monitor stay blank.
+"""
+import base64, glob, io, json, os, queue, re, socket, struct, subprocess, sys, threading, time
+
+from PIL import Image, ImageDraw, ImageFont
+
+PLUGIN = "com_mattdubs9699_MonitorInputs"
+ACTIONS = {"Name": "Monitor Name", "Next": "Next Input"}
+# Short names for common makers; others are looked up in PNP_IDS.
+VENDORS = {"SKG": "KTC", "ACR": "Acer", "DEL": "Dell", "GSM": "LG", "SAM": "Samsung",
+           "AUS": "ASUS", "ACI": "ASUS", "BNQ": "BenQ", "HPN": "HP", "HWP": "HP",
+           "LEN": "Lenovo", "GBT": "Gigabyte", "PHL": "Philips", "VSC": "ViewSonic",
+           "IVM": "iiyama", "ENC": "Eizo", "SNY": "Sony", "APP": "Apple", "XMI": "Xiaomi",
+           "MSI": "MSI", "AOC": "AOC"}
+DRM = "/sys/class/drm"
+PNP_IDS = "/usr/share/hwdata/pnp.ids"
+SHORT = {"DisplayPort": "DP"}
+FONT = "/usr/share/fonts/noto/NotoSans-Bold.ttf"
+STATE = os.path.join(os.environ.get("BALLISTA_DATA_DIR", "/nonexistent"), "last_inputs.json")
+# Optional {"<monitor name>": ["<input name>", ...]}: cycle only these inputs.
+# Re-read on every scan, so pressing a monitor's name key applies an edit.
+IN_USE = os.path.join(os.path.dirname(STATE), "inputs_in_use.json")
+RESCAN = 5              # seconds; skip automatic rescans closer together than this
+POLL = 3                # seconds between re-reads just after the page is used...
+POLL_IDLE = 30          # ...and once it has sat open for ACTIVE seconds
+ACTIVE = 60
+out_lock = threading.Lock()
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def emit(**event):
+    with out_lock:
+        sys.stdout.write(json.dumps(event) + "\n")
+        sys.stdout.flush()
+
+
+def run(*cmd):
+    """Returns (ok, stdout). stdin/stdout are our protocol, so never inherit them."""
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(cmd[0], "failed:", e)
+        return False, ""
+    if r.returncode:
+        log(" ".join(cmd), "->", r.returncode, (r.stderr or r.stdout).strip()[:300])
+    return r.returncode == 0, r.stdout
+
+
+def maker(code):
+    if code not in VENDORS:
+        VENDORS[code] = code
+        try:
+            with open(PNP_IDS, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith(code + "\t"):
+                        VENDORS[code] = " ".join(line.split("\t")[1].split()[:2])
+        except OSError:
+            pass
+    return VENDORS[code]
+
+
+def words(count, first, middle, last):
+    """Names for `count` positions along one axis."""
+    if count <= 3:
+        return [[], [""], [first, last], [first, middle, last]][count]
+    if count == 4:
+        return [first, f"{middle} {first}", f"{middle} {last}", last]
+    return [str(i + 1) for i in range(count)]
+
+
+def bands(rects, axis):
+    """Group rectangles into rows (axis 1) or columns (axis 0).
+
+    Rectangles share a band when they overlap by over a quarter of the smaller
+    one, so slightly misaligned monitors still count as one row.
+    """
+    groups = []
+    for key in rects:
+        lo, size = rects[key][axis], rects[key][axis + 2]
+        touching = [g for g in groups if any(
+            min(lo + size, rects[k][axis] + rects[k][axis + 2]) - max(lo, rects[k][axis])
+            > min(size, rects[k][axis + 2]) / 4 for k in g)]
+        groups = [g for g in groups if g not in touching] + [sum(touching, []) + [key]]
+    return sorted(groups, key=lambda g: min(rects[k][axis] for k in g))
+
+
+def arrange(rects):
+    """{key: (x, y, width, height)} -> [(key, "Top Left")] in reading order."""
+    def split(keys):
+        part = {k: rects[k] for k in keys}
+        if len(part) == 1:
+            return [(keys[0], [], [])]
+        for axis, names in ((1, ("Top", "Middle", "Bottom")), (0, ("Left", "Center", "Right"))):
+            groups = bands(part, axis)
+            if len(groups) > 1:
+                out = []
+                for word, group in zip(words(len(groups), *names), groups):
+                    for k, vert, horiz in split(group):
+                        out.append((k, [word] + vert, horiz) if axis else (k, vert, [word] + horiz))
+                return out
+        order = sorted(keys, key=lambda k: (rects[k][1], rects[k][0]))     # e.g. mirrored
+        return [(k, [], [f"#{i + 1}"]) for i, k in enumerate(order)]
+    return [(k, " ".join(v + h)) for k, v, h in split(sorted(rects))] if rects else []
+
+
+def wayland_screens():
+    """{connector: (x, y, width, height)} from the compositor, whichever it is.
+
+    A minimal Wayland client: list the outputs, then ask xdg-output for each
+    one's logical rectangle (scaling and rotation already applied).
+    """
+    name = os.environ.get("WAYLAND_DISPLAY")
+    if not name:
+        return {}
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), name)
+    text = lambda s: struct.pack("=I", len(s) + 1) + (s + "\0").encode().ljust((len(s) + 4) // 4 * 4, b"\0")
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(3)
+        sock.connect(path)
+        buf = b""
+
+        def send(obj, opcode, body):
+            sock.sendall(struct.pack("=II", obj, (8 + len(body)) << 16 | opcode) + body)
+
+        def events(callback):
+            """Yield (object, opcode, body) until the sync `callback` fires."""
+            nonlocal buf
+            send(1, 0, struct.pack("=I", callback))
+            while True:
+                while len(buf) < 8 or len(buf) < struct.unpack_from("=I", buf, 4)[0] >> 16:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        raise OSError("compositor closed the connection")
+                    buf += chunk
+                obj, word = struct.unpack_from("=II", buf)
+                body, buf = buf[8:word >> 16], buf[word >> 16:]
+                if obj == 1 and word & 0xFFFF == 0:
+                    raise OSError(f"Wayland error: {body!r}")
+                if obj == callback:
+                    return
+                yield obj, word & 0xFFFF, body
+
+        string = lambda b, at: b[at + 4:at + 3 + struct.unpack_from("=I", b, at)[0]].decode()
+        send(1, 1, struct.pack("=I", 2))                        # get_registry
+        outputs, manager = [], None
+        for obj, op, body in events(3):
+            if obj == 2 and op == 0:
+                number, iface = struct.unpack_from("=I", body)[0], string(body, 4)
+                version = struct.unpack("=I", body[-4:])[0]
+                if iface == "wl_output":
+                    outputs.append((number, min(version, 4)))
+                elif iface == "zxdg_output_manager_v1":
+                    manager = (number, min(version, 3))
+        if not manager:
+            return {}
+        bind = lambda number, iface, version, new: send(
+            2, 0, struct.pack("=I", number) + text(iface) + struct.pack("=II", version, new))
+        bind(manager[0], "zxdg_output_manager_v1", manager[1], 4)
+        found, new = {}, 5
+        for number, version in outputs:
+            bind(number, "wl_output", version, new)
+            send(4, 1, struct.pack("=II", new + 1, new))        # get_xdg_output
+            found[new] = found[new + 1] = {}
+            new += 2
+        for obj, op, body in events(new):
+            if obj not in found:
+                continue
+            if obj % 2:
+                if op == 4:                                     # wl_output.name
+                    found[obj]["name"] = string(body, 0)
+            elif op == 0:
+                found[obj]["pos"] = struct.unpack("=ii", body)
+            elif op == 1:
+                found[obj]["size"] = struct.unpack("=ii", body)
+            elif op == 3:                                       # xdg_output.name
+                found[obj].setdefault("name", string(body, 0))
+    return {o["name"]: o["pos"] + o["size"] for o in found.values()
+            if len(o) == 3 and min(o["size"]) > 0}
+
+
+def x11_screens():
+    """The same from xrandr. X drivers name connectors their own way, so match
+    them to the kernel's names by the monitor's EDID."""
+    if not os.environ.get("DISPLAY"):
+        return {}
+    kernel = {}
+    for path in glob.glob(DRM + "/card*-*/edid"):
+        with open(path, "rb") as f:
+            edid = f.read(128)
+        if edid:
+            kernel.setdefault(edid, []).append(os.path.basename(os.path.dirname(path)).partition("-")[2])
+    screens = {}
+    for block in re.split(r"(?m)^(?=\S)", run("xrandr", "--current", "--verbose")[1]):
+        head = re.match(r"(\S+) connected (?:primary )?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", block)
+        if not head:
+            continue
+        name, (w, h, x, y) = head[1], map(int, head.groups()[1:])
+        edid = re.search(r"EDID:\s*\n((?:\s+[0-9a-f]{32}\n)+)", block)
+        same = kernel.get(bytes.fromhex("".join(edid[1].split()))[:128], []) if edid else []
+        if len(same) == 1:
+            name = same[0]
+        else:
+            name = re.sub(r"^HDMI-(\d+)$", r"HDMI-A-\1", name)
+        screens[name] = (x, y, w, h)
+    return screens
+
+
+def screens():
+    """Returns (where the answer came from, {connector: rectangle})."""
+    for source, read in (("Wayland", wayland_screens), ("xrandr", x11_screens)):
+        try:
+            found = read()
+        except (OSError, ValueError, struct.error) as e:
+            log(source, "gave no screen positions:", e)
+            continue
+        if found:
+            return source, found
+    return None, {}
+
+
+class Monitor:
+    def __init__(self, connector, bus, vendor, model, serial):
+        self.connector, self.bus, self.vendor, self.model = connector, bus, vendor, model
+        self.name = name = f"{vendor} {model}".strip()
+        self.key = f"{name}/{serial}/{connector}"
+        self.order, self.place = 99, connector      # until its position is known
+        self.all_inputs = []            # [(value, name)] in the monitor's own order
+        self.inputs = []                # the ones we cycle through
+        self.current = None             # input value
+        self.known = False              # True when the monitor itself reported it
+        self.present, self.switched = True, False
+
+
+    @property
+    def title(self):
+        return f"{self.name} ({self.place or self.connector})"
+
+
+class Monitors:
+    """Everything that talks to the monitors. Only the worker thread changes it."""
+
+    def __init__(self):
+        self.items, self.scanned = [], 0.0
+        try:
+            self.last = dict(json.load(open(STATE)))
+        except (OSError, ValueError, TypeError):
+            self.last = {}
+
+    @staticmethod
+    def plugged_in():
+        """Connectors with a cable attached, leaving out laptop panels (no DDC/CI)."""
+        names = set()
+        for path in glob.glob(DRM + "/card*-*/status"):
+            name = os.path.basename(os.path.dirname(path)).partition("-")[2]
+            try:
+                with open(path) as f:
+                    if f.read().strip() == "connected" and not name.startswith(("eDP", "LVDS")):
+                        names.add(name)
+            except OSError:
+                pass
+        return names
+
+    @staticmethod
+    def detect():
+        ok, text = run("ddcutil", "detect", "--terse")
+        found = {}
+        if ok:
+            for block in re.split(r"\n\s*\n", text):
+                bus = re.search(r"/dev/i2c-(\d+)", block)
+                conn = re.search(r"DRM connector:\s+(?:card\d+-)?(\S+)", block)
+                mon = re.search(r"Monitor:\s+(\w*):([^:\n]*):(.*)", block)
+                if not (block.lstrip().startswith("Display") and bus and conn and mon):
+                    continue
+                vendor, model, serial = (s.strip() for s in mon.groups())
+                m = Monitor(conn[1], bus[1], maker(vendor), model, serial)
+                found[m.key] = m
+        return ok, found
+
+    def scan(self):
+        plugged = self.plugged_in()
+        ok, found = self.detect()
+        if len(found) < len(plugged):   # another program may have been using the bus
+            time.sleep(1)
+            again, more = self.detect()
+            ok, found = ok or again, {**found, **more}
+        items = []
+        for old in self.items:
+            new = found.pop(old.key, None)
+            if new:
+                old.bus, old.present = new.bus, True
+                items.append(old)
+            elif old.switched or not ok or old.connector in plugged:
+                # Showing another input can look like an unplug; keep the
+                # column so the user can still try to switch it back.
+                old.present = False
+                items.append(old)
+        items += found.values()
+        try:
+            in_use = dict(json.load(open(IN_USE)))
+        except FileNotFoundError:
+            in_use = {}
+        except (OSError, ValueError, TypeError) as e:
+            log("ignoring", IN_USE, e)
+            in_use = {}
+        for m in items:
+            if m.present:
+                if not m.all_inputs:
+                    m.all_inputs = self.read_inputs(m)
+                wanted = in_use.get(m.name) or []
+                m.inputs = [i for i in m.all_inputs if i[1] in wanted] or m.all_inputs
+                self.read_current(m)
+        if all(m.present for m in items):       # layout shifts while one is away
+            self.locate(items)
+        items.sort(key=lambda m: (m.order, m.connector))
+        self.items, self.scanned = items, time.monotonic()
+
+    @staticmethod
+    def read_inputs(m):
+        _, text = run("ddcutil", "--bus", m.bus, "capabilities")
+        part = re.search(r"Feature: 60 .*?\n(.*?)(?=\n\s*Feature:|\Z)", text, re.S)
+        return [(int(v, 16), n.strip()) for v, n in
+                re.findall(r"^\s*([0-9A-Fa-f]{2}): (.+)$", part[1], re.M)] if part else []
+
+    def read_current(self, m):
+        values = [v for v, _ in m.inputs]
+        _, text = run("ddcutil", "--bus", m.bus, "getvcp", "60", "--terse")
+        got = re.search(r"VCP 60 SNC x([0-9A-Fa-f]{2})", text)
+        if got and int(got[1], 16) in values:
+            m.current, m.known = int(got[1], 16), True
+            return
+        if m.known:
+            return                      # one failed read, e.g. while it is switching
+        # Never reported (the KTC always answers 0): use the last input we set,
+        # else the first one matching the PC's own cable type.
+        if m.current not in values:
+            kind = "DisplayPort" if m.connector.startswith("DP") else m.connector.split("-")[0]
+            m.current = self.last.get(m.key)
+            if m.current not in values:
+                m.current = next((v for v, n in m.inputs if n.startswith(kind)), None)
+
+    def poll(self):
+        """Re-read every monitor; returns True when a label needs redrawing.
+
+        Monitors leave an input without a signal by themselves after a while.
+        """
+        changed = False
+        for m in self.items:
+            if not m.present:
+                continue
+            before = m.current, m.known
+            self.read_current(m)
+            if (m.current, m.known) != before:
+                changed = True
+                log(f"{m.title}: now on {dict(m.inputs).get(m.current)}")
+        return changed
+
+    @staticmethod
+    def locate(items):
+        """Name each monitor's place from the desktop's screen layout."""
+        rects = screens()[1]
+        places = {k: (i, place) for i, (k, place) in enumerate(arrange(rects))}
+        for m in items:
+            m.order, m.place = places.get(m.connector, (99, m.connector))
+
+    def cycle(self, m):
+        if len(m.inputs) < 2:
+            log(m.title, "reports no inputs to cycle")
+            return False
+        if m.known:
+            self.read_current(m)        # may have been changed with its own buttons
+        values = [v for v, _ in m.inputs]
+        i = values.index(m.current) if m.current in values else -1
+        value, name = m.inputs[(i + 1) % len(values)]
+        log(f"{m.title}: switching to {name} (0x{value:02x})")
+        ok, _ = run("ddcutil", "--bus", m.bus, "--noverify", "setvcp", "60", f"0x{value:02x}")
+        if not ok:
+            return False
+        m.current, m.switched = value, True
+        self.last[m.key] = value
+        try:
+            with open(STATE, "w") as f:
+                json.dump(self.last, f)
+        except OSError as e:
+            log("cannot save state:", e)
+        return True
+
+
+def font(size):
+    try:
+        return ImageFont.truetype(FONT, size)
+    except OSError:
+        return ImageFont.load_default(size)
+
+
+def short(name):
+    for a, b in SHORT.items():
+        name = name.replace(a, b)
+    return name
+
+
+def fit(d, xy, text, size, width, fill):
+    while size > 8 and d.textlength(text, font=font(size)) > width:
+        size -= 2
+    d.text(xy, text, font=font(size), anchor="mm", fill=fill)
+
+
+def render(size, role, m, scanning):
+    s = 4                               # supersample for smooth edges
+    n = size * s
+    u = n / 96
+    img = Image.new("RGB", (n, n), "#000000")
+    d = ImageDraw.Draw(img)
+    if m is None:
+        if scanning and role == "Name":
+            fit(d, (48 * u, 48 * u), "...", round(24 * u), 88 * u, "#8a8a8a")
+        return img.resize((size, size), Image.LANCZOS)
+    live = "#ffffff" if m.present else "#8a8a8a"
+    accent = "#4da3ff" if m.present else "#8a8a8a"
+    names = dict(m.inputs)
+    values = list(names)
+    if role == "Name":
+        d.rounded_rectangle([27 * u, 6 * u, 69 * u, 32 * u], 4 * u,
+                            outline=accent, width=round(3 * u))
+        d.line([48 * u, 32 * u, 48 * u, 38 * u], fill=accent, width=round(4 * u))
+        d.line([38 * u, 39 * u, 58 * u, 39 * u], fill=accent, width=round(3 * u))
+        fit(d, (48 * u, 50 * u), m.vendor, round(16 * u), 90 * u, live)
+        fit(d, (48 * u, 66 * u), m.place or m.model, round(16 * u), 90 * u, live)
+        # "?" marks an input we inferred rather than read from the monitor
+        now = short(names.get(m.current, "unknown")) + ("" if m.known or len(m.inputs) == 1 else "?")
+        fit(d, (48 * u, 84 * u), now, round(13 * u), 90 * u, "#a0a0a0")
+    else:
+        pts = [(38, 14), (62, 32), (38, 50)]
+        usable = len(values) > 1
+        d.polygon([(x * u, y * u) for x, y in pts], fill=accent if usable else "#404040")
+        fit(d, (48 * u, 64 * u), "Next", round(15 * u), 90 * u,
+            live if usable else "#8a8a8a")
+        if not usable:
+            fit(d, (48 * u, 82 * u), "no other input", round(13 * u), 90 * u, "#8a8a8a")
+        elif m.current in values:
+            target = short(names[values[(values.index(m.current) + 1) % len(values)]])
+            fit(d, (48 * u, 82 * u), target, round(13 * u), 90 * u, "#a0a0a0")
+    return img.resize((size, size), Image.LANCZOS)
+
+
+class Plugin:
+    def __init__(self):
+        self.slots = {}                 # slot -> (key size, role, monitor index)
+        self.lock = threading.Lock()
+        self.monitors, self.jobs = Monitors(), queue.Queue()
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def monitor(self, index):
+        items = self.monitors.items
+        return items[index] if 0 <= index < len(items) else None
+
+    def draw(self, only=None):
+        with self.lock:
+            slots = dict(self.slots)
+        for slot, (size, role, index) in slots.items():
+            if only not in (None, slot):
+                continue
+            buf = io.BytesIO()
+            render(size, role, self.monitor(index), not self.monitors.scanned).save(buf, "PNG")
+            emit(event="set_frame", slot=slot, format="png",
+                 data=base64.b64encode(buf.getvalue()).decode())
+
+    def work(self):
+        used = time.monotonic()
+        while True:
+            with self.lock:
+                visible = bool(self.slots)
+            recent = time.monotonic() - used < ACTIVE
+            try:
+                job, slot, m = self.jobs.get(
+                    timeout=(POLL if recent else POLL_IDLE) if visible else None)
+                used = time.monotonic()
+            except queue.Empty:
+                job = "poll"
+            try:
+                if job == "poll":
+                    if self.monitors.poll():
+                        self.draw()
+                elif job == "scan":
+                    if slot or time.monotonic() - self.monitors.scanned > RESCAN \
+                            or not self.monitors.scanned:
+                        self.monitors.scan()
+                        log("monitors:", [(m.title, m.connector, m.present, len(m.inputs))
+                                          for m in self.monitors.items])
+                        self.draw()
+                elif self.monitors.cycle(m):
+                    self.draw()
+                else:
+                    emit(event="show_error", slot=slot, duration=2)
+            except Exception as e:      # keep the worker alive whatever a monitor answers
+                log("worker error:", repr(e))
+
+    def command(self, c):
+        """Returns True when Ballista asks us to quit."""
+        cmd, slot = c.get("cmd"), c.get("slot")
+        if cmd == "init_plugin":
+            icon = os.path.join(os.environ.get("BALLISTA_PLUGIN_DIR", "."), "assets/icon.png")
+            emit(event="plugin_initialized", plugin_id=PLUGIN, plugin_name="Monitor Inputs",
+                 actions=[dict(action_id=f"{PLUGIN}::{a}", action_name=n, icon_path=icon,
+                               supports_key=True, supports_dial=False,
+                               supports_touchscreen=False, show_labels=False)
+                          for a, n in ACTIONS.items()])
+            self.jobs.put(("scan", None, None))
+        elif cmd == "create_action":
+            key = re.search(r"key_(\d+)", slot or "")
+            role = (c.get("action_id") or "").rpartition("::")[2]
+            if key and role in ACTIONS:
+                size = min(c.get("key_width") or 96, c.get("key_height") or 96)
+                with self.lock:
+                    self.slots[slot] = (size, role, int(key[1]) % (c.get("cols") or 8) - 1)
+                self.draw(slot)
+                self.jobs.put(("scan", None, None))
+        elif cmd == "destroy_action":
+            with self.lock:
+                self.slots.pop(slot, None)
+        elif cmd == "get_action_config_rows":
+            emit(event="action_config_rows", slot=slot, rows=[])
+        elif cmd == "refresh_slot":
+            self.draw(slot)
+        elif cmd == "device_sleep" and not c.get("sleeping"):
+            self.draw()
+        elif cmd == "key_event" and c.get("event") == "short_up" and slot in self.slots:
+            _, role, index = self.slots[slot]
+            m = self.monitor(index)
+            if role == "Name":
+                self.jobs.put(("scan", slot, None))
+            elif m:
+                self.jobs.put(("next", slot, m))
+        elif cmd == "shutdown":
+            return True
+
+
+def main():
+    plugin = Plugin()
+    for line in sys.stdin:
+        try:
+            c = json.loads(line)
+        except ValueError:
+            continue
+        if plugin.command(c):
+            return
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--locations"]:         # used by setup-page --check
+        source, rects = screens()
+        print(json.dumps({"source": source, "places": arrange(rects), "rects": rects}))
+        sys.exit()
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass

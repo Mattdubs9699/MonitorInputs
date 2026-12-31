@@ -1,0 +1,97 @@
+# Monitor Inputs for Ballista (test build 1.4.0)
+
+Switch monitor inputs from a Stream Deck. A **Monitors** button opens a page
+with one column per detected monitor: maker, location and current input on top,
+**Next** input below it. Next wraps around, so it reaches every input. Back is
+in the top left.
+
+![The Monitors page on a Stream Deck XL](docs/monitors-page.png)
+
+Each monitor is named after its place in your display settings:
+
+![Monitor layouts and the keys they produce](docs/locations.png)
+
+*Both pictures are drawn by the plugin's own key renderer with example
+monitors. They are not photos, and Ballista's Back key may look different.*
+
+## Tested on
+
+- **Fully, with real monitors:** Ballista 0.5.2, a Stream Deck XL, KDE Plasma
+  on Wayland, and three monitors (2x Acer KA242Y, 1x KTC H32S17).
+- **Monitor locations only, with virtual screens:** GNOME 51, Sway and labwc on
+  Wayland; XFCE, Cinnamon, MATE and LXQt on X11. Input switching still needs
+  testing there.
+
+> **Hyprland is not supported in this test build.** It has not been tested, so
+> monitor locations and input switching may not work. You can try it at your
+> own risk, but it is not part of this round of testing.
+
+## You need
+
+- Linux with Ballista 0.3.0 or newer
+- A Stream Deck with keys and screens (not the Pedal). Back uses the first
+  column, so a Mini fits 2 monitors, a + or Neo 3, an MK.2 or Original 4, and
+  an XL 7
+- `ddcutil`, plus Pillow for the system Python
+  - Arch: `sudo pacman -S ddcutil python-pillow`
+  - Debian/Ubuntu: `sudo apt install ddcutil python3-pil`
+  - Fedora: `sudo dnf install ddcutil python3-pillow`
+- On X11 desktops only: `xrandr` (Arch: `xorg-xrandr`, Debian/Ubuntu:
+  `x11-xserver-utils`, Fedora: `xrandr`)
+- DDC/CI turned on in each monitor's own menu
+- Access to `/dev/i2c-*`. If `ddcutil detect` only works with sudo:
+  `sudo modprobe i2c-dev`, then `sudo usermod -aG i2c $USER`, then log out and
+  back in. (If there is no `i2c` group, see ddcutil's own documentation.)
+
+## Install
+
+1. Download the zip from the
+   [latest release](https://github.com/Mattdubs9699/MonitorInputs/releases). In
+   Ballista's store, choose **Install Local > Install from ZIP** and pick it.
+2. Check the requirements:
+
+       python3 ~/.local/share/ballista/plugins/com_mattdubs9699_MonitorInputs/setup-page --check
+
+3. Quit Ballista from its tray icon, then run the same command without
+   `--check`. It backs up your profile and puts the Monitors button on a free
+   key. Use `--key N` to choose the key (1 = top left) or `--profile NAME` to
+   choose the profile.
+4. Start Ballista.
+
+## Good to know
+
+- **Switching to an empty input** makes the screen go black for a few seconds.
+  Many monitors then jump back by themselves. Keep the monitor's own buttons
+  handy the first time.
+- **A `?` after the input** means the monitor doesn't report its input, so the
+  plugin shows the last one it asked for. It can be wrong.
+- **Pressing a monitor's name** rescans.
+- **To skip inputs you don't use**, create
+  `~/.local/share/ballista/plugin_data/com_mattdubs9699_MonitorInputs/inputs_in_use.json`
+  and press a name key:
+
+      {"Acer KA242Y": ["HDMI-1"], "KTC H32S17": ["DisplayPort-1", "HDMI-1"]}
+
+  Use the maker and model as shown in the plugin's log (see below). `ddcutil capabilities`
+  lists the input names under "Feature: 60".
+- **Location** (Left, Center, Top, Bottom Right...) comes from your desktop's
+  display settings, including stacked, pyramid and grid layouts. After
+  rearranging screens there, press a name key. Columns run top to bottom, then
+  left to right. It works on Wayland desktops and, through `xrandr`, on X11
+  ones. If no location is found, the connector (such as HDMI-A-1) is shown.
+
+## Remove
+
+Delete the Monitors key in Ballista, then uninstall the plugin there.
+
+## Reporting a problem
+
+Open an [issue](https://github.com/Mattdubs9699/MonitorInputs/issues). Useful
+to include: monitor models, desktop, the output of `setup-page --check`,
+and the plugin's log lines:
+
+    grep "MonitorInputs\]" ~/.local/share/ballista/logs/ballista.log | tail -40
+
+## License
+
+MIT

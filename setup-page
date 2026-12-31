@@ -1,0 +1,142 @@
+#!/usr/bin/python3
+"""Add the Monitors page to a Ballista profile. Run with --help for options.
+
+Ballista must be closed: it rewrites profiles.json while it runs.
+"""
+import argparse, copy, glob, json, os, re, shutil, subprocess, sys, time, uuid
+
+ID = "com_mattdubs9699_MonitorInputs"
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "ballista")
+GRIDS = {"StreamDeckXL": (4, 8), "StreamDeckPlusXL": (4, 9),
+         "StreamDeckMK2": (3, 5), "StreamDeckOriginal": (3, 5),
+         "StreamDeckPlus": (2, 4), "StreamDeckNeo": (2, 4),
+         "StreamDeckMini": (2, 3), "StreamDeckStudio": (2, 16)}
+CORE = ("com.ballista.core", "Ballista")
+
+
+def check():
+    """Report anything that would stop the plugin from working."""
+    ok = True
+    try:
+        import PIL                                              # noqa: F401
+        print("ok    Pillow")
+    except ImportError:
+        ok = False
+        print("FAIL  Pillow is missing for /usr/bin/python3 (package python-pillow or python3-pil)")
+    if not shutil.which("ddcutil"):
+        print("FAIL  ddcutil is not installed")
+        return False
+    if not any(os.access(d, os.R_OK | os.W_OK) for d in glob.glob("/dev/i2c-*")):
+        ok = False
+        print("FAIL  no access to /dev/i2c-*: load i2c-dev and join the i2c group (see README)")
+    try:
+        out = subprocess.run(["ddcutil", "detect", "--terse"], capture_output=True,
+                             text=True, timeout=30).stdout
+    except subprocess.TimeoutExpired:
+        out = ""
+    count = len(re.findall(r"^Display \d+", out, re.M))
+    ok = ok and count > 0
+    try:
+        out_places = subprocess.run([sys.executable, os.path.join(HERE, "bin/monitor-inputs"), "--locations"],
+                                    capture_output=True, text=True, timeout=30).stdout
+        found = json.loads(out_places)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        found = {"source": None, "places": []}
+    desktop = f"{os.environ.get('XDG_CURRENT_DESKTOP', '?')}, {os.environ.get('XDG_SESSION_TYPE', '?')}"
+    if found["source"]:
+        print(f"ok    locations from {found['source']} ({desktop}): "
+              + ", ".join(f"{c} = {p or 'only screen'}" for c, p in found["places"]))
+    else:
+        print(f"note  no screen locations ({desktop}); keys will show connector names instead")
+    print(f"{'ok  ' if count else 'FAIL'}  ddcutil found {count} controllable monitor(s)")
+    return ok
+
+
+def key(plugin, action_id, action_name, settings=None, **look):
+    a = dict(title="", show_title=True, font_family="Cantarell", font_size=11,
+             text_color="#ffffff", bg_color="#000000", vertical_align="Bottom",
+             icon_path=None, icon_scale=100, top_label=None, center_label=None,
+             bottom_label=None, custom_title_override=False, custom_icon_override=False)
+    a.update(look)
+    return dict(uuid=str(uuid.uuid4()), plugin_id=plugin[0], plugin_name=plugin[1],
+                action_id=action_id, action_name=action_name, appearance=a,
+                states=[copy.deepcopy(a)], current_state=0, parameters={},
+                raw_settings=settings or {})
+
+
+def pick_profile(store, name):
+    usable = [p for p in store["profiles"] if p["device_kind"] in GRIDS]
+    active = set(store.get("active_by_device", {}).values())
+    found = [p for p in usable if (p["name"] == name if name else p["id"] in active)]
+    if len(found) > 1 and name:
+        found = [p for p in found if p["id"] in active] or found
+    if len(found) == 1:
+        return found[0]
+    names = ", ".join(sorted({f'"{p["name"]}" ({p["device_kind"]})' for p in usable}))
+    sys.exit(f"Could not pick one profile. Use --profile NAME. Usable: {names or 'none'}.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Add a Monitors page to your Ballista profile.")
+    ap.add_argument("--check", action="store_true", help="only check requirements, change nothing")
+    ap.add_argument("--key", type=int, metavar="N",
+                    help="key for the Monitors button, 1 = top left (default: a free key, bottom row first)")
+    ap.add_argument("--profile", metavar="NAME", help="profile to change (default: the active one)")
+    args = ap.parse_args()
+
+    healthy = check()
+    if args.check:
+        sys.exit(0 if healthy else 1)
+    if subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "ballista"],
+                      stdout=subprocess.DEVNULL).returncode == 0:
+        sys.exit("Ballista is running. Quit it from its tray icon, then run this again.")
+
+    path = os.path.join(DATA, "profiles.json")
+    try:
+        with open(path) as f:
+            store = json.load(f)
+    except FileNotFoundError:
+        sys.exit(f"{path} not found. Start Ballista once first.")
+    prof = pick_profile(store, args.profile)
+    rows, cols = GRIDS[prof["device_kind"]]
+    if any(k["plugin_id"] == ID for p in prof.get("folders", {}).values()
+           for k in p["keys"].values()):
+        sys.exit(f'Profile "{prof["name"]}" already has a Monitors page.')
+
+    page = prof["pages"][0]
+    if args.key is None:
+        order = [r * cols + c for r in reversed(range(rows)) for c in range(cols)]
+        slot = next((k for k in order if str(k) not in page["keys"]), None)
+        if slot is None:
+            sys.exit("The first page has no free key. Clear one in Ballista first.")
+    else:
+        slot = args.key - 1
+        if not 0 <= slot < rows * cols:
+            sys.exit(f"--key must be 1 to {rows * cols} on this deck.")
+        if str(slot) in page["keys"]:
+            sys.exit(f"Key {args.key} is already used. Clear it in Ballista or pick another.")
+
+    keys = {"0": key(CORE, "ballista.folder_back", "Back", title="Back")}
+    for row, (role, name) in enumerate((("Name", "Monitor Name"), ("Next", "Next Input"))):
+        for col in range(1, cols):
+            keys[str(row * cols + col)] = key((ID, "Monitor Inputs"), f"{ID}::{role}", name)
+    fid = str(uuid.uuid4())
+    prof.setdefault("folders", {})[fid] = dict(id=0, name="Monitors", keys=keys,
+                                               dial_actions={}, touchscreen_action=None)
+    page["keys"][str(slot)] = key(
+        CORE, "ballista.folder", "Folder", {"folder_id": fid, "folder_name": "Monitors"},
+        title="Monitors", icon_path=os.path.join(HERE, "assets/icon.png"), icon_scale=80,
+        custom_icon_override=True)
+
+    backup = f"{path}.bak-monitors-{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(path, backup)
+    with open(path + ".tmp", "w") as f:
+        json.dump(store, f, indent=2)
+    os.replace(path + ".tmp", path)
+    print(f'Added the Monitors button to key {slot + 1} of page 1, profile "{prof["name"]}".')
+    print(f"Backup: {backup}\nStart Ballista again to use it.")
+
+
+if __name__ == "__main__":
+    main()
