@@ -1,9 +1,9 @@
-# Monitor Inputs for Ballista (test build 1.5.0)
+# Monitor Inputs for Ballista (test build 1.6.0)
 
 Switch monitor inputs from a Stream Deck. A **Monitors** button opens a page
 with one column per detected monitor: maker, location and current input on top,
 **Next** input below it. Next wraps around, so it reaches every input. Back is
-in the top left.
+in the top left, with **Rescan** below it.
 
 ![The Monitors page on a Stream Deck XL](docs/monitors-page.png)
 
@@ -64,8 +64,8 @@ If something doesn't work, check the requirements:
 
     python3 ~/.local/share/ballista/plugins/com_mattdubs9699_MonitorInputs/setup-page --check
 
-**Coming from 1.4.0?** An existing Monitors folder keeps working. Loose
-**Monitor Name** and **Next Input** keys can be deleted.
+**Updating from an older version?** The old Monitors folder keeps working but
+has no Rescan key. Delete it, drag **Monitors** on again and press it.
 
 ## Good to know
 
@@ -74,10 +74,14 @@ If something doesn't work, check the requirements:
   handy the first time.
 - **A `?` after the input** means the monitor doesn't report its input, so the
   plugin shows the last one it asked for. It can be wrong.
-- **Pressing a monitor's name** rescans.
+- **After plugging in, unplugging or rearranging monitors,** press **Rescan**.
+  Opening the page also rescans.
+- **A greyed-out monitor** has stopped answering, sometimes because it is
+  showing another input. Try **Next** to bring it back. **Rescan** removes it
+  if it is no longer connected.
 - **To skip inputs you don't use**, create
   `~/.local/share/ballista/plugin_data/com_mattdubs9699_MonitorInputs/inputs_in_use.json`
-  and press a name key:
+  and press **Rescan**:
 
       {"Acer KA242Y": ["HDMI-1"], "KTC H32S17": ["DisplayPort-1", "HDMI-1"]}
 
@@ -85,7 +89,7 @@ If something doesn't work, check the requirements:
   lists the input names under "Feature: 60".
 - **Location** (Left, Center, Top, Bottom Right...) comes from your desktop's
   display settings, including stacked, pyramid and grid layouts. After
-  rearranging screens there, press a name key. Columns run top to bottom, then
+  rearranging screens there, press **Rescan**. Columns run top to bottom, then
   left to right. It works on Wayland desktops and, through `xrandr`, on X11
   ones. If no location is found, the connector (such as HDMI-A-1) is shown.
 

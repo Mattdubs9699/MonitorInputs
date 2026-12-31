@@ -7,7 +7,7 @@ arranged in the desktop's display settings. Columns without a monitor stay blank
 
 Ballista only offers the user one action, "Monitors". Plugins cannot create
 folders, so its first press runs setup-page, which turns the key into a real
-Ballista folder already holding the Name and Next keys below.
+Ballista folder already holding the Rescan, Name and Next keys below.
 """
 import base64, glob, io, json, os, queue, re, socket, struct, subprocess, sys, threading, time
 
@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 PLUGIN = "com_mattdubs9699_MonitorInputs"
 ACTIONS = {"Monitors": "Monitors"}       # listed in Ballista
-GENERATED = ("Name", "Next")            # only ever placed by setup-page
+GENERATED = ("Name", "Next", "Rescan")            # only ever placed by setup-page
 # Short names for common makers; others are looked up in PNP_IDS.
 VENDORS = {"SKG": "KTC", "ACR": "Acer", "DEL": "Dell", "GSM": "LG", "SAM": "Samsung",
            "AUS": "ASUS", "ACI": "ASUS", "BNQ": "BenQ", "HPN": "HP", "HWP": "HP",
@@ -290,24 +290,30 @@ class Monitors:
                 found[m.key] = m
         return ok, found
 
-    def scan(self):
+    def scan(self, asked=False):
+        """Detect monitors. `asked` is True when the user pressed a key for it."""
         plugged = self.plugged_in()
         ok, found = self.detect()
         if len(found) < len(plugged):   # another program may have been using the bus
             time.sleep(1)
             again, more = self.detect()
             ok, found = ok or again, {**found, **more}
+        taken = {m.connector for m in found.values()}
         items = []
         for old in self.items:
             new = found.pop(old.key, None)
             if new:
                 old.bus, old.present = new.bus, True
                 items.append(old)
-            elif old.switched or not ok or old.connector in plugged:
-                # Showing another input can look like an unplug; keep the
-                # column so the user can still try to switch it back.
+            elif old.connector in taken:
+                continue                # another monitor took its place
+            elif old.connector in plugged or not ok or (old.switched and not asked):
+                # Showing another input can look like an unplug, so keep that
+                # column to switch it back, until the user asks for a rescan.
                 old.present = False
                 items.append(old)
+            else:
+                log(f"{old.title}: gone")
         items += found.values()
         try:
             in_use = dict(json.load(open(IN_USE)))
@@ -323,8 +329,10 @@ class Monitors:
                 wanted = in_use.get(m.name) or []
                 m.inputs = [i for i in m.all_inputs if i[1] in wanted] or m.all_inputs
                 self.read_current(m)
-        if all(m.present for m in items):       # layout shifts while one is away
-            self.locate(items)
+        # The desktop closes the gap while a monitor is away, so keep the places
+        # everyone had, unless a new monitor needs one.
+        if all(m.present for m in items) or any(m.order == 99 for m in items):
+            self.locate([m for m in items if m.present])
         items.sort(key=lambda m: (m.order, m.connector))
         self.items, self.scanned = items, time.monotonic()
 
@@ -456,6 +464,19 @@ def render(size, role, m, scanning):
     return img.resize((size, size), Image.LANCZOS)
 
 
+def render_rescan(size, busy):
+    n = size * 4
+    u = n / 96
+    img = Image.new("RGB", (n, n), "#000000")
+    d = ImageDraw.Draw(img)
+    color = "#8a8a8a" if busy else "#4da3ff"
+    d.arc([30 * u, 14 * u, 66 * u, 50 * u], 20, 310, fill=color, width=round(5 * u))
+    d.polygon([(x * u, y * u) for x, y in ((55, 26), (69, 27), (65, 12))], fill=color)
+    fit(d, (48 * u, 72 * u), "Scanning" if busy else "Rescan", round(15 * u), 90 * u,
+        "#8a8a8a" if busy else "#ffffff")
+    return img.resize((size, size), Image.LANCZOS)
+
+
 def render_setup(size, status):
     n = size * 4
     u = n / 96
@@ -473,6 +494,7 @@ def render_setup(size, status):
 class Plugin:
     def __init__(self):
         self.status = ("Press to", "set up")
+        self.scanning = False
         self.setup = None               # the running setup-page process
         self.slots = {}                 # slot -> (key size, role, monitor index)
         self.lock = threading.Lock()
@@ -491,6 +513,7 @@ class Plugin:
                 continue
             buf = io.BytesIO()
             image = (render_setup(size, self.status) if role == "Monitors" else
+                     render_rescan(size, self.scanning) if role == "Rescan" else
                      render(size, role, self.monitor(index), not self.monitors.scanned))
             image.save(buf, "PNG")
             emit(event="set_frame", slot=slot, format="png",
@@ -515,10 +538,16 @@ class Plugin:
                 elif job == "scan":
                     if slot or time.monotonic() - self.monitors.scanned > RESCAN \
                             or not self.monitors.scanned:
-                        self.monitors.scan()
+                        self.scanning = True
+                        if slot:
+                            self.draw()
+                        try:
+                            self.monitors.scan(asked=bool(slot))
+                        finally:
+                            self.scanning = False
+                            self.draw()
                         log("monitors:", [(m.title, m.connector, m.present, len(m.inputs))
                                           for m in self.monitors.items])
-                        self.draw()
                 elif self.monitors.cycle(m):
                     self.draw()
                 else:
@@ -588,7 +617,9 @@ class Plugin:
             m = self.monitor(index)
             if role == "Monitors":
                 self.create_folder()
-            elif role == "Name":
+            elif role in ("Rescan", "Name"):
+                if self.scanning:
+                    return
                 self.jobs.put(("scan", slot, None))
             elif m:
                 self.jobs.put(("next", slot, m))

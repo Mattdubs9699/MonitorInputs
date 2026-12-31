@@ -83,6 +83,7 @@ def convert(store):
                 for row, (role, name) in enumerate((("Name", "Monitor Name"), ("Next", "Next Input"))):
                     for col in range(1, cols):
                         keys[str(row * cols + col)] = key((ID, "Monitor Inputs"), f"{ID}::{role}", name)
+                keys[str(cols)] = key((ID, "Monitor Inputs"), f"{ID}::Rescan", "Rescan")
                 fid = str(uuid.uuid4())
                 folders[fid] = dict(id=0, name="Monitors", keys=keys, dial_actions={},
                                     touchscreen_action=None)
