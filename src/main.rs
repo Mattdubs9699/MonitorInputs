@@ -135,20 +135,28 @@ fn emit(event: Value) {
 /// Rows in Action Settings.
 const PICK: u64 = 0;
 const RESCAN_BUTTON: u64 = 1;
-const AUTOMATIC: &str = "Automatic";
+/// Shown while a key has no monitor.
+const NONE: &str = "Choose a monitor";
+/// Ballista creates a page's keys one by one; they are all there after this pause.
+const SETTLED: Duration = Duration::from_millis(500);
 
 struct Slot {
     size: u32,
     /// As saved in the user's profile: "monitor" (its key) and "monitor_name"
     /// once one is picked.
     settings: Map<String, Value>,
-    /// The monitors behind the dropdown's entries after "Automatic", as last sent.
+    /// The monitors behind the dropdown's entries, as last sent.
     offered: Vec<(String, String)>,
 }
 
 impl Slot {
     fn picked(&self) -> Option<&str> {
         self.settings.get("monitor")?.as_str()
+    }
+
+    fn choose(&mut self, key: &str, name: &str) {
+        self.settings.insert("monitor".into(), key.into());
+        self.settings.insert("monitor_name".into(), name.into());
     }
 
     fn picked_name(&self) -> &str {
@@ -171,18 +179,21 @@ fn key_number(slot: &str) -> Option<(&str, usize)> {
 }
 
 /// Finds a picked monitor, also when it moved to another port. That needs its
-/// serial number, or a twin could be mistaken for it.
+/// serial number, or a twin could be mistaken for it. Bus numbers ("i2c-4") are
+/// not ports: they can change at every boot.
 fn find<'a>(monitors: &'a [Monitor], key: &str) -> Option<&'a Monitor> {
     monitors.iter().find(|m| m.key == key).or_else(|| {
-        let (identity, _) = key.rsplit_once('/')?;
+        let (identity, port) = key.rsplit_once('/')?;
         let mut same = monitors.iter().filter(|m| m.key.rsplit_once('/').is_some_and(|(i, _)| i == identity));
-        same.next().filter(|_| !identity.ends_with('/') && same.next().is_none())
+        same.next().filter(|_| (port.starts_with("i2c") || !identity.ends_with('/')) && same.next().is_none())
     })
 }
 
 enum Job {
     /// `asked` when the user pressed Rescan.
     Scan { asked: bool },
+    /// Save a monitor for the keys that have none yet.
+    Settle,
     Next { slot: String, monitor: String },
 }
 
@@ -194,12 +205,14 @@ struct State {
     scanning: bool,
     /// Rescan is trying the monitors' inputs, so key presses have to wait.
     checking: bool,
+    /// When the last key appeared.
+    created: Option<Instant>,
     /// Devices that are switched off for now.
     asleep: HashSet<String>,
 }
 
 impl State {
-    /// The monitor for a key: the picked one, or on "Automatic" the next one
+    /// The monitor for a key: the picked one, or for a new key the next one
     /// that no other key of the page has.
     fn target(&self, name: &str) -> Option<Target<'_>> {
         let slot = self.slots.get(name)?;
@@ -215,6 +228,23 @@ impl State {
         self.monitors.iter().filter(|m| !taken.contains(&&m.key)).nth(place).map(Target::Monitor)
     }
 
+    /// Gives every key without a monitor the one it shows; returns those keys.
+    fn settle(&mut self) -> Vec<String> {
+        let new = self.slots.iter().filter(|(_, s)| s.picked().is_none());
+        let choices: Vec<_> = new
+            .filter_map(|(name, _)| match self.target(name)? {
+                Target::Monitor(m) => Some((name.clone(), m.key.clone(), m.name())),
+                Target::Missing(_) => None,
+            })
+            .collect();
+        for (name, key, title) in &choices {
+            if let Some(slot) = self.slots.get_mut(name) {
+                slot.choose(key, title);
+            }
+        }
+        choices.into_iter().map(|(name, ..)| name).collect()
+    }
+
     fn visible(&self) -> bool {
         self.slots.keys().any(|name| !self.asleep.iter().any(|d| on_device(name, d)))
     }
@@ -223,14 +253,17 @@ impl State {
     fn rows(&mut self, name: &str) -> Option<Value> {
         let mut offered: Vec<_> = self.monitors.iter().map(|m| (m.key.clone(), m.title())).collect();
         let slot = self.slots.get(name)?;
-        let mut selected = 0;
-        if let Some(key) = slot.picked() {
-            let found = find(&self.monitors, key).and_then(|m| offered.iter().position(|(k, _)| *k == m.key));
-            selected = 1 + found.unwrap_or_else(|| {
-                offered.push((key.to_string(), format!("{}, not connected", slot.picked_name())));
+        let selected = match self.target(name) {
+            Some(Target::Monitor(m)) => offered.iter().position(|(k, _)| *k == m.key).unwrap_or(0),
+            _ => {
+                // Picking this last entry changes nothing.
+                offered.push(match slot.picked() {
+                    Some(key) => (key.to_string(), format!("{}, not connected", slot.picked_name())),
+                    None => (String::new(), NONE.to_string()),
+                });
                 offered.len() - 1
-            });
-        }
+            }
+        };
         let inputs = match self.target(name) {
             _ if !self.scanned => "Looking for monitors...".to_string(),
             _ if self.checking => "Trying every input. Screens go dark for up to a minute...".into(),
@@ -246,13 +279,15 @@ impl State {
             None => "Every monitor already has a key".into(),
         };
         let busy = self.scanning || self.checking;
-        let options: Vec<_> = [AUTOMATIC].into_iter().chain(offered.iter().map(|(_, title)| title.as_str())).collect();
+        let options: Vec<_> = offered.iter().map(|(_, title)| title.as_str()).collect();
         let rows = json!([
             {"index": PICK, "type": "ComboRow", "title": "Monitor", "options": options, "selected": selected},
             {"index": RESCAN_BUTTON, "type": "ButtonRow", "title": "", "inline": true,
              "button_label": if busy { "Scanning" } else { "Rescan" }, "sensitive": !busy,
              "subtitle": "Finds monitors and tries their inputs. Screens go dark for a moment"},
             {"index": 2, "type": "ActionRow", "title": "Inputs", "subtitle": inputs},
+            {"index": 3, "type": "ActionRow", "title": "Tip",
+             "subtitle": "Keep Auto Input (or Auto Source) on in the monitor's own menu, or it can get stuck on an input without a picture"},
         ]);
         self.slots.get_mut(name)?.offered = offered;
         Some(rows)
@@ -328,7 +363,7 @@ impl Plugin {
             }
             "destroy_action" => {
                 self.state().slots.remove(slot);
-                self.show(); // "Automatic" keys may move up
+                self.show(); // another key may need its monitor
             }
             // The device shows another page now.
             "clear_device_actions" => self.state().slots.retain(|name, _| !on_device(name, slot)),
@@ -376,7 +411,10 @@ impl Plugin {
         let side = |name: &str| c[name].as_u64().filter(|n| *n > 0).unwrap_or(96);
         let size = side("key_width").min(side("key_height")) as u32;
         let settings = c["settings"].as_object().cloned().unwrap_or_default();
-        self.state().slots.insert(slot.to_string(), Slot { size, settings, offered: vec![] });
+        let mut state = self.state();
+        state.slots.insert(slot.to_string(), Slot { size, settings, offered: vec![] });
+        state.created = Some(Instant::now());
+        drop(state);
         // Python plugins can still draw on a key after its page was left, and
         // Ballista saves that (github.com/oparada1988/Ballista/issues/7), so start
         // clean. On a clean key these change nothing.
@@ -386,6 +424,7 @@ impl Plugin {
         }
         self.show();
         self.queue(Job::Scan { asked: false });
+        self.queue(Job::Settle);
     }
 
     /// The user picked an entry in the dropdown.
@@ -395,15 +434,13 @@ impl Plugin {
         let Some(slot) = state.slots.get_mut(name) else {
             return;
         };
-        if choice == 0 {
-            slot.settings.remove("monitor");
-            slot.settings.remove("monitor_name");
-        } else if let Some((key, _)) = slot.offered.get(choice - 1).cloned() {
-            if let Some(title) = names.get(&key) {
-                slot.settings.insert("monitor_name".into(), title.as_str().into());
-            }
-            slot.settings.insert("monitor".into(), key.into());
-        }
+        let Some((key, _)) = slot.offered.get(choice).cloned() else {
+            return;
+        };
+        let Some(title) = names.get(&key) else {
+            return; // not connected, or NONE
+        };
+        slot.choose(&key, title);
         emit(json!({"event": "set_settings", "slot": name, "settings": slot.settings}));
         drop(state);
         self.show();
@@ -464,7 +501,9 @@ impl Plugin {
                 state.checking &= !asked;
                 drop(state);
                 self.publish(monitors);
+                self.settle(monitors, asked);
             }
+            Job::Settle => self.settle(monitors, false),
             Job::Next { slot, monitor } => {
                 if monitors.cycle(&monitor) {
                     self.publish(monitors);
@@ -472,6 +511,28 @@ impl Plugin {
                     emit(json!({"event": "show_error", "slot": slot, "duration": 2}));
                 }
             }
+        }
+    }
+
+    /// Saves a monitor for new keys. While one is still missing, e.g. right after
+    /// startup, that waits for the next scan, or until the user asks for one.
+    fn settle(&self, monitors: &Monitors, asked: bool) {
+        if monitors.scanned.is_none() || !(monitors.complete || asked) {
+            return;
+        }
+        let mut state = self.state();
+        while let Some(left) = state.created.and_then(|t| SETTLED.checked_sub(t.elapsed())).filter(|d| !d.is_zero()) {
+            drop(state);
+            thread::sleep(left);
+            state = self.state();
+        }
+        let changed = state.settle();
+        for name in &changed {
+            emit(json!({"event": "set_settings", "slot": name, "settings": state.slots[name].settings}));
+        }
+        drop(state);
+        if !changed.is_empty() {
+            self.show();
         }
     }
 
@@ -544,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_keys_share_out_the_monitors() {
+    fn new_keys_share_out_the_monitors() {
         let s = state(&["A/1/x", "B/2/y", "C/3/z"], &[("d::key_10", None), ("d::key_2", None), ("d::key_9", None),
                       ("d::key_11", None), ("e::key_0", None), ("d::key_5::multi_a", None)]);
         let got = ["d::key_2", "d::key_9", "d::key_10", "d::key_11", "e::key_0", "d::key_5::multi_a"].map(|k| shown(&s, k));
@@ -552,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_keys_skip_picked_monitors() {
+    fn new_keys_skip_picked_monitors() {
         let s = state(&["A/1/x", "B/2/y"], &[("d::key_0", None), ("d::key_1", Some("A/1/x")), ("d::key_2", None)]);
         assert_eq!(["d::key_0", "d::key_1", "d::key_2"].map(|k| shown(&s, k)), ["B/2/y", "A/1/x", "none"]);
     }
@@ -565,6 +626,20 @@ mod tests {
         assert_eq!(pick(&["A/1/x"], "B/2/y"), "missing Old");
         assert_eq!(pick(&["B//x"], "B//y"), "missing Old"); // maybe its twin
         assert_eq!(pick(&["B/0/x", "B/0/z"], "B/0/y"), "missing Old");
+        assert_eq!(pick(&["A/1/x", "B//i2c-5"], "B//i2c-4"), "B//i2c-5"); // other bus number
+        assert_eq!(pick(&["B//i2c-5", "B//i2c-6"], "B//i2c-4"), "missing Old");
+    }
+
+    #[test]
+    fn new_keys_keep_their_monitor() {
+        let mut s = state(&["A/1/x", "B/2/y"], &[("d::key_0", None), ("d::key_1", Some("A/1/x")), ("d::key_2", None)]);
+        assert_eq!(s.settle(), ["d::key_0"]);
+        assert_eq!(s.slots["d::key_0"].settings["monitor"], "B/2/y");
+        assert!(s.settle().is_empty());
+        s.slots.remove("d::key_1");
+        assert_eq!(shown(&s, "d::key_0"), "B/2/y");
+        assert_eq!(s.settle(), ["d::key_2"]);
+        assert_eq!(shown(&s, "d::key_2"), "A/1/x");
     }
 
     #[test]
@@ -572,11 +647,13 @@ mod tests {
         let mut s = state(&["A/1/x", "B/2/y"], &[("d::key_0", Some("B/2/y")), ("d::key_1", Some("C/3/z")), ("d::key_2", None)]);
         let row = |s: &mut State, k| s.rows(k).unwrap()[0].clone();
         let first = row(&mut s, "d::key_0");
-        assert_eq!((first["selected"].as_u64(), first["options"].as_array().unwrap().len()), (Some(2), 3));
+        assert_eq!((first["selected"].as_u64(), first["options"].as_array().unwrap().len()), (Some(1), 2));
         let gone = row(&mut s, "d::key_1");
-        assert_eq!((gone["selected"].as_u64(), &gone["options"][3]), (Some(3), &json!("Old, not connected")));
+        assert_eq!((gone["selected"].as_u64(), &gone["options"][2]), (Some(2), &json!("Old, not connected")));
         assert_eq!(s.slots["d::key_1"].offered[2].0, "C/3/z");
         assert_eq!(row(&mut s, "d::key_2")["selected"], 0);
+        s.monitors.clear();
+        assert_eq!(row(&mut s, "d::key_2")["options"], json!([NONE]));
         assert!(s.rows("d::key_9").is_none());
     }
 

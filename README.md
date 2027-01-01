@@ -1,6 +1,6 @@
 # Monitor Inputs for Ballista
 
-**Plugin version:** 2.1.1 · **Ballista:** for 0.6.0
+**Plugin version:** 2.1.2 · **Ballista:** for 0.6.0
 
 Switch monitor inputs from a Stream Deck. Each **Switch Input** key shows one
 monitor: its maker, location and current input. Press it to switch that monitor
@@ -22,6 +22,8 @@ monitors. They are not photos.*
   Plasma on Wayland, and three monitors (2x Acer KA242Y, 1x KTC H32S17). Rescan
   found a Nintendo Switch 2 on the KTC, and the key switched from the PC to it
   and back.
+- **Version 2.1.1, finding the monitor only:** Linux Mint with ddcutil 1.4.1 and a
+  Lenovo T2324pA.
 - **Monitor locations only, with virtual screens, on 1.x:** GNOME 51, Sway and labwc on
   Wayland; XFCE, Cinnamon, MATE and LXQt on X11. Input switching still needs
   testing there.
@@ -53,9 +55,9 @@ monitors. They are not photos.*
    Ballista's store, choose **Install Local > Install from ZIP** and pick it.
 2. Drag **Switch Input** onto a free key, once for each monitor.
 
-The keys share out your monitors by themselves: the first key gets the first
-monitor, the next key the second, and so on. To choose yourself, select the key
-in Ballista and pick a **Monitor** in its Action Settings.
+A new key takes the first monitor that has no key on that page yet, and keeps it.
+To choose another, select the key in Ballista and pick a **Monitor** in its
+Action Settings.
 
 3. Turn on and wake your other devices, leave Auto Input on in each monitor's own
    menu, and press **Rescan** in a key's Action Settings. The plugin tries every
@@ -102,7 +104,8 @@ plugin no longer restarts Ballista or changes your profile.
   display settings, including stacked, pyramid and grid layouts. After
   rearranging screens there, press **Rescan**. Monitors are ordered top to
   bottom, then left to right. It works on Wayland desktops and, through `xrandr`, on X11
-  ones. If no location is found, the connector (such as HDMI-A-1) is shown.
+  ones. If no location is found, the connector (such as HDMI-A-1) is shown, or the
+  monitor's bus (such as i2c-4) if `ddcutil` cannot tell the connector.
 
 ## Remove
 

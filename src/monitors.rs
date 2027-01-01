@@ -89,7 +89,15 @@ impl Monitor {
 
     pub fn title(&self) -> String {
         let place = if self.place.is_empty() { &self.connector } else { &self.place };
+        if self.place.is_empty() && self.unplaced() {
+            return self.name(); // the only monitor, and "i2c-4" tells nobody anything
+        }
         format!("{} ({place})", self.name())
+    }
+
+    /// True when only the I2C bus is known, not the connector.
+    fn unplaced(&self) -> bool {
+        self.connector.starts_with("i2c-")
     }
 
     pub fn input_name(&self, value: Option<u8>) -> Option<&str> {
@@ -248,8 +256,22 @@ fn parse_detect(text: &str, connector_of: impl Fn(&str) -> Option<String>) -> Ve
             switched: false,
         };
         monitor.key = format!("{}/{serial}/{connector}", monitor.name());
+        // Some models start with the maker's code ("LEN T2324pA"). Keys keep it, so
+        // choices saved by older versions stay valid.
+        if let Some(rest) = model.strip_prefix(code).and_then(|m| m.strip_prefix(' ')).map(str::trim).filter(|m| !m.is_empty()) {
+            monitor.model = rest.to_string();
+        }
         found.retain(|m| m.key != monitor.key);
         found.push(monitor);
+    }
+    // Bus numbers can change at every boot, so leave them out of the key where the
+    // serial number is enough.
+    let identity = |m: &Monitor| m.key.rsplit_once('/').map(|(i, _)| i.to_string()).unwrap_or_default();
+    let identities: Vec<_> = found.iter().map(identity).collect();
+    for (m, own) in found.iter_mut().zip(&identities) {
+        if m.unplaced() && !own.ends_with('/') && identities.iter().filter(|i| *i == own).count() == 1 {
+            m.key = format!("{own}/i2c");
+        }
     }
     found
 }
@@ -323,6 +345,8 @@ fn inputs_in_use() -> HashMap<String, Vec<String>> {
 pub struct Monitors {
     pub items: Vec<Monitor>,
     pub scanned: Option<Instant>,
+    /// The last scan found a monitor on every connected port.
+    pub complete: bool,
     /// The last input we set, by monitor key.
     last: Map<String, Value>,
     /// The inputs that showed a picture at the last Rescan, by monitor key.
@@ -341,7 +365,7 @@ fn save(name: &str, map: &Map<String, Value>) {
 
 impl Monitors {
     pub fn new() -> Self {
-        Monitors { items: vec![], scanned: None, last: load("last_inputs.json"), live: load("live_inputs.json") }
+        Monitors { items: vec![], scanned: None, complete: false, last: load("last_inputs.json"), live: load("live_inputs.json") }
     }
 
     /// Tries every input of one monitor and keeps those that show a picture. The
@@ -401,7 +425,8 @@ impl Monitors {
         let mut items = Vec::new();
         for mut old in self.items.drain(..) {
             if let Some(i) = found.iter().position(|m| m.key == old.key) {
-                old.bus = found.remove(i).bus;
+                let new = found.remove(i);
+                (old.bus, old.connector) = (new.bus, new.connector);
                 old.present = true;
                 items.push(old);
             } else if taken.contains(&old.connector) {
@@ -422,7 +447,8 @@ impl Monitors {
             if m.all_inputs.is_empty() {
                 m.all_inputs = parse_inputs(&run(&["ddcutil", "--bus", &m.bus, "capabilities"]).1);
             }
-            let wanted = in_use.get(&m.name());
+            // Before 2.1.2 the name could contain the maker's code, as the key still does.
+            let wanted = in_use.get(&m.name()).or_else(|| in_use.get(m.key.rsplitn(3, '/').nth(2)?));
             m.allowed = m.all_inputs.clone();
             m.allowed.retain(|(_, name)| wanted.is_some_and(|w| w.contains(name)));
             if m.allowed.is_empty() {
@@ -442,6 +468,12 @@ impl Monitors {
                 };
             }
         }
+        if let [only] = &mut items[..]
+            && only.unplaced()
+        {
+            only.place.clear();
+        }
+        self.complete = items.iter().filter(|m| m.present).count() >= plugged.len();
         items.sort_by(|a, b| (a.order, &a.connector).cmp(&(b.order, &b.connector)));
         self.items = items;
         self.scanned = Some(Instant::now());
@@ -519,7 +551,26 @@ mod tests {
                     Display 2\n   I2C bus:  /dev/i2c-5\n   Monitor:             LEN:T2324pA:V5678\n";
         let found = parse_detect(text, |bus| (bus == "4").then(|| "HDMI-A-1".into()));
         let got: Vec<_> = found.iter().map(|m| (m.key.as_str(), m.bus.as_str())).collect();
-        assert_eq!(got, [("Lenovo T2324pA/V1234/HDMI-A-1", "4"), ("Lenovo T2324pA/V5678/i2c-5", "5")]);
+        assert_eq!(got, [("Lenovo T2324pA/V1234/HDMI-A-1", "4"), ("Lenovo T2324pA/V5678/i2c", "5")]);
+        assert_eq!(found[1].title(), "Lenovo T2324pA (i2c-5)");
+    }
+
+    #[test]
+    fn maker_code_in_model() {
+        // ddcutil 1.4.1 on Linux Mint 22
+        let text = "Display 1\n   I2C bus:          /dev/i2c-4\n   Monitor:          LEN:LEN T2324pA:V1554226\n";
+        let mut m = parse_detect(text, |_| None).remove(0);
+        assert_eq!((m.name().as_str(), m.key.as_str()), ("Lenovo T2324pA", "Lenovo LEN T2324pA/V1554226/i2c"));
+        m.place.clear();
+        assert_eq!(m.title(), "Lenovo T2324pA");
+    }
+
+    #[test]
+    fn twins_on_unknown_connectors() {
+        let text = "Display 1\n /dev/i2c-4\n Monitor: LEN:A:0\n\nDisplay 2\n /dev/i2c-5\n Monitor: LEN:A:0\n\n\
+                    Display 3\n /dev/i2c-6\n Monitor: LEN:B:\n";
+        let keys: Vec<_> = parse_detect(text, |_| None).into_iter().map(|m| m.key).collect();
+        assert_eq!(keys, ["Lenovo A/0/i2c-4", "Lenovo A/0/i2c-5", "Lenovo B//i2c-6"]);
     }
 
     #[test]
