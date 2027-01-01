@@ -1,45 +1,40 @@
 # Monitor Inputs for Ballista
 
-**Plugin version:** 2.0.0 (test build) · **Ballista:** for 0.6.0
+**Plugin version:** 2.1.0 · **Ballista:** for 0.6.0
 
-Switch monitor inputs from a Stream Deck. A **Monitors** button opens a page
-with one column per detected monitor: maker, location and current input on top,
-**Next** input below it. Next wraps around, so it reaches every input. Back is
-in the top left, with **Rescan** below it.
+Switch monitor inputs from a Stream Deck. Each **Switch Input** key shows one
+monitor: its maker, location and current input. Press it to switch that monitor
+to its next input. Only inputs that showed a picture at the last **Rescan** are
+used.
 
-![The Monitors page on a Stream Deck XL](docs/monitors-page.png)
+![Three Switch Input keys on a six-key deck](docs/keys.png)
 
 Each monitor is named after its place in your display settings:
 
 ![Monitor layouts and the keys they produce](docs/locations.png)
 
 *The keys in both pictures are drawn by the plugin itself with example
-monitors. They are not photos, and Ballista's Back key may look different.*
+monitors. They are not photos.*
 
 ## Tested on
 
-- **With real monitors:** a Stream Deck XL, KDE Plasma on Wayland, and three
-  monitors (2x Acer KA242Y, 1x KTC H32S17).
-  - Version 2.0.0 (rewritten in Rust): first-press setup, monitor detection,
-    the page and Back tested on Ballista 0.6.0. Switching inputs has only been
-    tested with simulated monitors since the rewrite.
-  - Version 1.6.2 (Python): tested on Ballista 0.6.0, including Next, Rescan
-    and Back.
+- **Version 2.1.0, with real devices:** a Stream Deck XL, Ballista 0.6.0, KDE
+  Plasma on Wayland, and three monitors (2x Acer KA242Y, 1x KTC H32S17). Rescan
+  found a Nintendo Switch 2 on the KTC, and the key switched from the PC to it
+  and back.
 - **Monitor locations only, with virtual screens, on 1.x:** GNOME 51, Sway and labwc on
   Wayland; XFCE, Cinnamon, MATE and LXQt on X11. Input switching still needs
   testing there.
 
-> **Hyprland is not supported in this test build.** It has not been tested, so
+> **Hyprland is not supported yet.** It has not been tested, so
 > monitor locations and input switching may not work. You can try it at your
-> own risk, but it is not part of this round of testing.
+> own risk.
 
 ## You need
 
 - 64-bit PC Linux (x86_64) with Ballista 0.3.0 or newer (tested on 0.5.2 and
   0.6.0 only)
-- A Stream Deck with keys and screens (not the Pedal). Back uses the first
-  column, so a Mini fits 2 monitors, a + or Neo 3, an MK.2 or Original 4, and
-  an XL 7
+- A Stream Deck with keys and screens (not the Pedal)
 - `ddcutil`
   - Arch: `sudo pacman -S ddcutil`
   - Debian/Ubuntu: `sudo apt install ddcutil`
@@ -56,40 +51,45 @@ monitors. They are not photos, and Ballista's Back key may look different.*
 1. Download the zip from the
    [latest release](https://github.com/Mattdubs9699/MonitorInputs/releases). In
    Ballista's store, choose **Install Local > Install from ZIP** and pick it.
-2. Drag **Monitors** onto any free key.
-3. Press that key on the deck once. Ballista closes and comes back by itself
-   within a few seconds, and the key is now a folder.
-4. Press it again to open it. Back, the monitors and their inputs are already
-   in place. There is nothing to add inside the folder.
+2. Drag **Switch Input** onto a free key, once for each monitor.
 
-The restart is needed because Ballista only reads its profiles when it starts.
-Your profile is backed up first, next to `profiles.json`.
+The keys share out your monitors by themselves: the first key gets the first
+monitor, the next key the second, and so on. To choose yourself, select the key
+in Ballista and pick a **Monitor** in its Action Settings.
 
-If the key says **First close** and an app's name, that app was started from
-the deck and would be closed by the restart. Close it and press again.
+3. Turn on and wake your other devices, leave Auto Input on in each monitor's own
+   menu, and press **Rescan** in a key's Action Settings. The plugin tries every
+   input and keeps the ones with a picture. Screens go dark for up to a minute.
 
 If something doesn't work, check the requirements:
 
     ~/.local/share/ballista/plugins/com_mattdubs9699_MonitorInputs/bin/linux-x86_64/monitor-inputs --check
 
-**Updating?** Install the new zip over the old version. Don't uninstall first,
-as that deletes the plugin's settings. Folders made by older versions keep
-working, but only new ones have a black background on every key (and, before
-1.6.0, a Rescan key). To get that, delete the folder key, drag **Monitors** on
-again and press it. Version 2 no longer needs Python or Pillow.
+**Updating from 2.0.0 or older?** Install the new zip over the old version. Don't
+uninstall first, as that deletes the plugin's settings. The old **Monitors**
+folder no longer works: delete it and add **Switch Input** keys instead. The
+plugin no longer restarts Ballista or changes your profile.
 
 ## Good to know
 
 - **Switching to an empty input** makes the screen go black for a few seconds.
   Many monitors then jump back by themselves. Keep the monitor's own buttons
   handy the first time.
+- **If a monitor jumps back to the PC after a few seconds,** it found no picture
+  on that input. Check that the other device is awake and its cable carries video.
+- **Leave Auto Input (or Auto Source) on** in the monitor's own menu if you can.
+  With it off, some monitors (such as the KTC H32S17) fall asleep on an input
+  without a picture and then ignore the PC. Use the monitor's own buttons to
+  bring it back.
 - **A `?` after the input** means the monitor doesn't report its input, so the
   plugin shows the last one it asked for. It can be wrong.
-- **After plugging in, unplugging or rearranging monitors,** press **Rescan**.
-  Opening the page also rescans.
+- **After connecting another device or rearranging monitors,** press **Rescan**
+  again. A device that is off or asleep is not found. Some monitors never tell
+  which input they show; there, finding inputs may not work.
 - **A greyed-out monitor** has stopped answering, sometimes because it is
-  showing another input. Try **Next** to bring it back. **Rescan** removes it
-  if it is no longer connected.
+  showing another input. Press the key to try to bring it back.
+- **"Not connected"** means the chosen monitor is gone, or that there are more
+  keys than monitors.
 - **To skip inputs you don't use**, create
   `~/.local/share/ballista/plugin_data/com_mattdubs9699_MonitorInputs/inputs_in_use.json`
   and press **Rescan**:
@@ -100,13 +100,13 @@ again and press it. Version 2 no longer needs Python or Pillow.
   lists the input names under "Feature: 60".
 - **Location** (Left, Center, Top, Bottom Right...) comes from your desktop's
   display settings, including stacked, pyramid and grid layouts. After
-  rearranging screens there, press **Rescan**. Columns run top to bottom, then
-  left to right. It works on Wayland desktops and, through `xrandr`, on X11
+  rearranging screens there, press **Rescan**. Monitors are ordered top to
+  bottom, then left to right. It works on Wayland desktops and, through `xrandr`, on X11
   ones. If no location is found, the connector (such as HDMI-A-1) is shown.
 
 ## Remove
 
-Delete the Monitors key in Ballista, then uninstall the plugin there.
+Delete the Switch Input keys in Ballista, then uninstall the plugin there.
 
 ## Reporting a problem
 

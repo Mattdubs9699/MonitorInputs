@@ -1,30 +1,24 @@
 //! Ballista native plugin: cycle monitor inputs over DDC/CI with ddcutil.
 //!
-//! A key's grid column picks its monitor: column 0 is left for the folder's Back
-//! and Rescan keys, then monitors follow in reading order (top to bottom, left to
-//! right) as arranged in the desktop's display settings. Columns without a
-//! monitor stay blank.
-//!
-//! Ballista only offers the user one action, "Monitors". Plugins cannot create
-//! folders, so its first press runs setup.rs, which turns the key into a real
-//! Ballista folder already holding the Rescan, Name, Next and Blank keys below.
+//! There is one action, "Switch Input". Each key shows one monitor, and a press
+//! switches that monitor to its next input. The monitor is picked in the key's
+//! Action Settings. On "Automatic", the keys of a page share out the monitors in
+//! reading order as arranged in the desktop's display settings.
 
+mod check;
 mod draw;
 mod layout;
 mod monitors;
 mod screens;
-mod setup;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use monitors::{Monitor, Monitors};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
-    env, fs,
-    io::{self, BufRead, BufReader, Read, Write},
-    os::unix::process::CommandExt,
+    collections::{BTreeMap, HashSet},
+    env,
+    io::{self, BufRead, Read, Write},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
     process::{Command, ExitCode, Stdio},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard,
@@ -38,11 +32,9 @@ pub const PLUGIN: &str = "com_mattdubs9699_MonitorInputs";
 
 /// Skip automatic rescans closer together than this.
 const RESCAN: Duration = Duration::from_secs(5);
-/// Time between looks at Ballista's profiles while the page is open.
-const TICK: Duration = Duration::from_secs(1);
-/// Time between re-reads just after the page is used...
+/// Time between re-reads while a key is visible and was just used...
 const POLL: Duration = Duration::from_secs(3);
-/// ...and once it has sat open for ACTIVE.
+/// ...and once nothing was pressed for ACTIVE.
 const POLL_IDLE: Duration = Duration::from_secs(30);
 const ACTIVE: Duration = Duration::from_secs(60);
 /// A stuck ddcutil is stopped after this.
@@ -99,20 +91,16 @@ pub fn run(command: &[&str]) -> (bool, String) {
     let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
     if !status.success() {
         let why: String = if err.trim().is_empty() { &out } else { &err }.trim().chars().take(300).collect();
-        log!("{} -> {status}: {why}", command.join(" "));
+        // Once is enough for a sleeping monitor that is read every few seconds.
+        static LAST: Mutex<String> = Mutex::new(String::new());
+        let text = format!("{} -> {status}: {why}", command.join(" "));
+        let mut last = lock(&LAST);
+        if *last != text {
+            log!("{text}");
+            *last = text;
+        }
     }
     (status.success(), out)
-}
-
-/// Lets a program outlive this one.
-pub fn detached(command: &mut Command) -> &mut Command {
-    // SAFETY: setsid is async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        })
-    }
 }
 
 enum Output {
@@ -144,51 +132,135 @@ fn emit(event: Value) {
     let _ = lock(&OUTPUT).send(Output::Event(event));
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Role {
-    /// The key the user places; its first press creates the folder.
-    Monitors,
-    Rescan,
-    Name,
-    Next,
-    /// Only there for its black background.
-    Blank,
+/// Rows in Action Settings.
+const PICK: u64 = 0;
+const RESCAN_BUTTON: u64 = 1;
+const AUTOMATIC: &str = "Automatic";
+
+struct Slot {
+    size: u32,
+    /// As saved in the user's profile: "monitor" (its key) and "monitor_name"
+    /// once one is picked.
+    settings: Map<String, Value>,
+    /// The monitors behind the dropdown's entries after "Automatic", as last sent.
+    offered: Vec<(String, String)>,
 }
 
-impl Role {
-    fn parse(action_id: &str) -> Option<Role> {
-        Some(match action_id.rsplit("::").next()? {
-            "Monitors" => Role::Monitors,
-            "Rescan" => Role::Rescan,
-            "Name" => Role::Name,
-            "Next" => Role::Next,
-            "Blank" => Role::Blank,
-            _ => return None,
-        })
+impl Slot {
+    fn picked(&self) -> Option<&str> {
+        self.settings.get("monitor")?.as_str()
+    }
+
+    fn picked_name(&self) -> &str {
+        self.settings.get("monitor_name").and_then(Value::as_str).unwrap_or("Monitor")
     }
 }
 
-#[derive(Clone, Copy)]
-struct Slot {
-    size: u32,
-    role: Role,
-    /// Column 0 has no monitor.
-    monitor: Option<usize>,
+/// What a key has to show.
+#[derive(Debug, PartialEq)]
+enum Target<'a> {
+    Monitor(&'a Monitor),
+    Missing(&'a str),
+}
+
+/// Splits "device::key_3" into the device and the key's number. None for the
+/// steps of a multi-action ("device::key_3::multi_x").
+fn key_number(slot: &str) -> Option<(&str, usize)> {
+    let (device, key) = slot.rsplit_once("::").unwrap_or(("", slot));
+    Some((device, key.strip_prefix("key_")?.parse().ok()?))
+}
+
+/// Finds a picked monitor, also when it moved to another port. That needs its
+/// serial number, or a twin could be mistaken for it.
+fn find<'a>(monitors: &'a [Monitor], key: &str) -> Option<&'a Monitor> {
+    monitors.iter().find(|m| m.key == key).or_else(|| {
+        let (identity, _) = key.rsplit_once('/')?;
+        let mut same = monitors.iter().filter(|m| m.key.rsplit_once('/').is_some_and(|(i, _)| i == identity));
+        same.next().filter(|_| !identity.ends_with('/') && same.next().is_none())
+    })
 }
 
 enum Job {
-    /// `asked` when the user pressed a key for it.
+    /// `asked` when the user pressed Rescan.
     Scan { asked: bool },
     Next { slot: String, monitor: String },
 }
 
+#[derive(Default)]
 struct State {
     slots: BTreeMap<String, Slot>,
     monitors: Vec<Monitor>,
     scanned: bool,
     scanning: bool,
-    status: Vec<String>,
-    setting_up: bool,
+    /// Rescan is trying the monitors' inputs, so key presses have to wait.
+    checking: bool,
+    /// Devices that are switched off for now.
+    asleep: HashSet<String>,
+}
+
+impl State {
+    /// The monitor for a key: the picked one, or on "Automatic" the next one
+    /// that no other key of the page has.
+    fn target(&self, name: &str) -> Option<Target<'_>> {
+        let slot = self.slots.get(name)?;
+        if let Some(key) = slot.picked() {
+            return Some(find(&self.monitors, key).map_or(Target::Missing(slot.picked_name()), Target::Monitor));
+        }
+        let Some((device, number)) = key_number(name) else {
+            return self.monitors.first().map(Target::Monitor);
+        };
+        let page = || self.slots.iter().filter_map(|(n, s)| Some((key_number(n)?, s))).filter(|((d, _), _)| *d == device);
+        let taken: Vec<_> = page().filter_map(|(_, s)| Some(&find(&self.monitors, s.picked()?)?.key)).collect();
+        let place = page().filter(|((_, n), s)| *n < number && s.picked().is_none()).count();
+        self.monitors.iter().filter(|m| !taken.contains(&&m.key)).nth(place).map(Target::Monitor)
+    }
+
+    fn visible(&self) -> bool {
+        self.slots.keys().any(|name| !self.asleep.iter().any(|d| on_device(name, d)))
+    }
+
+    /// The controls in Action Settings.
+    fn rows(&mut self, name: &str) -> Option<Value> {
+        let mut offered: Vec<_> = self.monitors.iter().map(|m| (m.key.clone(), m.title())).collect();
+        let slot = self.slots.get(name)?;
+        let mut selected = 0;
+        if let Some(key) = slot.picked() {
+            let found = find(&self.monitors, key).and_then(|m| offered.iter().position(|(k, _)| *k == m.key));
+            selected = 1 + found.unwrap_or_else(|| {
+                offered.push((key.to_string(), format!("{}, not connected", slot.picked_name())));
+                offered.len() - 1
+            });
+        }
+        let inputs = match self.target(name) {
+            _ if !self.scanned => "Looking for monitors...".to_string(),
+            _ if self.checking => "Trying every input. Screens go dark for up to a minute...".into(),
+            Some(Target::Monitor(m)) if !m.present => "This monitor is not answering".into(),
+            Some(Target::Monitor(m)) if m.inputs.is_empty() => "This monitor does not list its inputs".into(),
+            Some(Target::Monitor(m)) => {
+                let names: Vec<_> = m.inputs.iter().map(|(_, n)| n.as_str()).collect();
+                let only = if names.len() == 1 { ". Turn on your other devices, then press Rescan to find them" } else { "" };
+                names.join(", ") + only
+            }
+            Some(Target::Missing(_)) => "This monitor is not connected".into(),
+            None if self.monitors.is_empty() => "No monitor found".into(),
+            None => "Every monitor already has a key".into(),
+        };
+        let busy = self.scanning || self.checking;
+        let options: Vec<_> = [AUTOMATIC].into_iter().chain(offered.iter().map(|(_, title)| title.as_str())).collect();
+        let rows = json!([
+            {"index": PICK, "type": "ComboRow", "title": "Monitor", "options": options, "selected": selected},
+            {"index": RESCAN_BUTTON, "type": "ButtonRow", "title": "", "inline": true,
+             "button_label": if busy { "Scanning" } else { "Rescan" }, "sensitive": !busy,
+             "subtitle": "Finds monitors and tries their inputs. Screens go dark for a moment"},
+            {"index": 2, "type": "ActionRow", "title": "Inputs", "subtitle": inputs},
+        ]);
+        self.slots.get_mut(name)?.offered = offered;
+        Some(rows)
+    }
+}
+
+fn on_device(slot: &str, device: &str) -> bool {
+    slot.strip_prefix(device).is_some_and(|rest| rest.starts_with("::"))
 }
 
 struct Plugin {
@@ -211,84 +283,35 @@ impl Plugin {
         let _ = lock(&self.jobs).send(job);
     }
 
-    /// Draws one key, or all of them.
-    fn draw(&self, only: Option<&str>) {
+    /// Draws every key and refreshes their Action Settings.
+    fn show(&self) {
         let _drawing = lock(&self.drawing);
-        let state = self.state();
-        let frames: Vec<_> = state
-            .slots
-            .iter()
-            .filter(|(name, _)| only.is_none_or(|o| o == *name))
-            .map(|(name, slot)| {
-                let monitor = slot.monitor.and_then(|i| state.monitors.get(i));
-                let png = match (slot.role, monitor) {
-                    (Role::Monitors, _) => draw::setup(slot.size, &state.status),
-                    (Role::Blank, _) => draw::blank(slot.size),
-                    (Role::Rescan, _) => draw::rescan(slot.size, state.scanning),
-                    (Role::Name, Some(m)) => draw::name(slot.size, m),
-                    (Role::Next, Some(m)) => draw::next(slot.size, m),
-                    (Role::Name, None) if !state.scanned => draw::searching(slot.size),
-                    _ => draw::blank(slot.size),
-                };
-                (name.clone(), png)
-            })
-            .collect();
-        drop(state);
-        for (slot, png) in frames {
-            // Ballista lets some plugins (Discord, for one) keep drawing on a key
-            // position after their page was left, and saves the result into our
-            // key. Clear that first; on a clean key these change nothing.
-            emit(json!({"event": "set_media", "slot": slot, "media_path": ""}));
-            for position in ["top", "center", "bottom"] {
-                emit(json!({"event": "set_label", "slot": slot, "text": "", "position": position}));
+        let mut state = self.state();
+        let names: Vec<_> = state.slots.keys().cloned().collect();
+        for name in names {
+            let size = state.slots[&name].size;
+            let png = match state.target(&name) {
+                _ if !state.scanned => draw::searching(size),
+                Some(Target::Monitor(m)) => draw::monitor(size, m),
+                Some(Target::Missing(title)) => draw::missing(size, title),
+                None => draw::missing(size, "Monitor"),
+            };
+            emit(json!({"event": "set_frame", "slot": name, "format": "png", "data": STANDARD.encode(png)}));
+            if let Some(rows) = state.rows(&name) {
+                emit(json!({"event": "action_config_rows", "slot": name, "rows": rows}));
             }
-            emit(json!({"event": "set_frame", "slot": slot, "format": "png", "data": STANDARD.encode(png)}));
         }
-    }
-
-    fn show(&self, status: &str) {
-        self.state().status = status.split('|').map(String::from).collect();
-        self.draw(None);
-    }
-
-    /// Hands over to setup.rs, which has to restart Ballista.
-    fn create_folder(self: &Arc<Self>) {
-        if std::mem::replace(&mut self.state().setting_up, true) {
-            return;
-        }
-        self.show("Setting up,|please wait");
-        let plugin = self.clone();
-        thread::spawn(move || {
-            if let Err(e) = plugin.run_setup() {
-                log!("cannot start setup: {e}");
-                plugin.show("Setup failed,|see log");
-            }
-            plugin.state().setting_up = false;
-        });
-    }
-
-    fn run_setup(&self) -> io::Result<()> {
-        let mut command = Command::new(env::current_exe()?);
-        command.args(["--convert", &std::os::unix::process::parent_id().to_string()]);
-        command.current_dir("/").stdin(Stdio::null()).stdout(Stdio::piped());
-        let mut child = detached(&mut command).spawn()?;
-        // On success Ballista (and this plugin) stops, so any line is a problem.
-        for line in BufReader::new(child.stdout.take().expect("piped")).lines().map_while(Result::ok) {
-            log!("setup: {line}");
-            self.show(line.trim());
-        }
-        child.wait().map(|_| ())
     }
 
     /// Handles one command; returns false when Ballista asks us to quit.
-    fn command(self: &Arc<Self>, c: &Value) -> bool {
+    fn command(&self, c: &Value) -> bool {
         let slot = c["slot"].as_str().unwrap_or_default();
         match c["cmd"].as_str().unwrap_or_default() {
             "init_plugin" => {
                 emit(json!({
                     "event": "plugin_initialized", "plugin_id": PLUGIN, "plugin_name": "Monitor Inputs",
                     "actions": [{
-                        "action_id": format!("{PLUGIN}::Monitors"), "action_name": "Monitors",
+                        "action_id": format!("{PLUGIN}::SwitchInput"), "action_name": "Switch Input",
                         "icon_name": "video-display-symbolic", "icon_path": "",
                         "supports_key": true, "supports_dial": false, "supports_touchscreen": false,
                         "show_labels": false,
@@ -297,13 +320,49 @@ impl Plugin {
                 self.queue(Job::Scan { asked: false });
             }
             "create_action" => self.create_action(slot, c),
+            "update_action_settings" => {
+                if let Some(s) = self.state().slots.get_mut(slot) {
+                    s.settings = c["settings"].as_object().cloned().unwrap_or_default();
+                }
+                self.show();
+            }
             "destroy_action" => {
                 self.state().slots.remove(slot);
+                self.show(); // "Automatic" keys may move up
             }
-            "get_action_config_rows" => emit(json!({"event": "action_config_rows", "slot": slot, "rows": []})),
-            "refresh_slot" => self.draw(Some(slot)),
-            "device_sleep" if c["sleeping"] != true => self.draw(None),
-            "key_event" if c["event"] == "short_up" => self.press(slot),
+            // The device shows another page now.
+            "clear_device_actions" => self.state().slots.retain(|name, _| !on_device(name, slot)),
+            "device_sleep" => {
+                if c["sleeping"] == true {
+                    self.state().asleep.insert(slot.to_string());
+                } else {
+                    self.state().asleep.remove(slot);
+                    self.show();
+                    self.queue(Job::Scan { asked: false });
+                }
+            }
+            "get_action_config_rows" | "refresh_slot" => self.show(),
+            "set_action_config_row" if c["index"] == PICK => {
+                if let Some(choice) = c["selected"].as_u64() {
+                    self.pick(slot, choice as usize);
+                }
+            }
+            "trigger_action_config_button" if c["index"] == RESCAN_BUTTON => {
+                // The worker clears both when done.
+                let mut state = self.state();
+                let busy = std::mem::replace(&mut state.checking, true);
+                state.scanning = true;
+                drop(state);
+                if !busy {
+                    self.queue(Job::Scan { asked: true });
+                }
+                self.show();
+            }
+            "key_event" if c["event"] == "short_up" && !self.state().checking => {
+                if let Some(Target::Monitor(m)) = self.state().target(slot) {
+                    self.queue(Job::Next { slot: slot.into(), monitor: m.key.clone() });
+                }
+            }
             "shutdown" => return false,
             _ => {}
         }
@@ -311,55 +370,52 @@ impl Plugin {
     }
 
     fn create_action(&self, slot: &str, c: &Value) {
-        let digits = slot.rsplit_once("key_").map(|(_, n)| n.parse::<usize>());
-        let role = Role::parse(c["action_id"].as_str().unwrap_or_default());
-        let (Some(Ok(key)), Some(role)) = (digits, role) else {
+        if slot.is_empty() || !c["action_id"].as_str().is_some_and(|id| id.ends_with("::SwitchInput")) {
             return;
-        };
-        let number = |name: &str, or: u64| c[name].as_u64().filter(|n| *n > 0).unwrap_or(or);
-        let size = number("key_width", 96).min(number("key_height", 96)) as u32;
-        let column = key % number("cols", 8) as usize;
-        self.state().slots.insert(slot.to_string(), Slot { size, role, monitor: column.checked_sub(1) });
-        self.draw(Some(slot));
-        if role != Role::Monitors {
-            self.queue(Job::Scan { asked: false });
         }
+        let side = |name: &str| c[name].as_u64().filter(|n| *n > 0).unwrap_or(96);
+        let size = side("key_width").min(side("key_height")) as u32;
+        let settings = c["settings"].as_object().cloned().unwrap_or_default();
+        self.state().slots.insert(slot.to_string(), Slot { size, settings, offered: vec![] });
+        // Python plugins can still draw on a key after its page was left, and
+        // Ballista saves that (github.com/oparada1988/Ballista/issues/7), so start
+        // clean. On a clean key these change nothing.
+        emit(json!({"event": "set_media", "slot": slot, "media_path": ""}));
+        for position in ["top", "center", "bottom"] {
+            emit(json!({"event": "set_label", "slot": slot, "text": "", "position": position}));
+        }
+        self.show();
+        self.queue(Job::Scan { asked: false });
     }
 
-    fn press(self: &Arc<Self>, slot: &str) {
+    /// The user picked an entry in the dropdown.
+    fn pick(&self, name: &str, choice: usize) {
         let mut state = self.state();
-        let Some(Slot { role, monitor, .. }) = state.slots.get(slot).copied() else {
+        let names: BTreeMap<_, _> = state.monitors.iter().map(|m| (m.key.clone(), m.name())).collect();
+        let Some(slot) = state.slots.get_mut(name) else {
             return;
         };
-        match role {
-            Role::Monitors => {
-                drop(state);
-                self.create_folder();
+        if choice == 0 {
+            slot.settings.remove("monitor");
+            slot.settings.remove("monitor_name");
+        } else if let Some((key, _)) = slot.offered.get(choice - 1).cloned() {
+            if let Some(title) = names.get(&key) {
+                slot.settings.insert("monitor_name".into(), title.as_str().into());
             }
-            Role::Rescan | Role::Name => {
-                // The worker clears `scanning` when done.
-                if !std::mem::replace(&mut state.scanning, true) {
-                    self.queue(Job::Scan { asked: true });
-                }
-            }
-            Role::Blank => {}
-            Role::Next => {
-                if let Some(m) = monitor.and_then(|i| state.monitors.get(i)) {
-                    self.queue(Job::Next { slot: slot.into(), monitor: m.key.clone() });
-                }
-            }
+            slot.settings.insert("monitor".into(), key.into());
         }
+        emit(json!({"event": "set_settings", "slot": name, "settings": slot.settings}));
+        drop(state);
+        self.show();
     }
 
     /// Everything that talks to the monitors happens here, one job at a time.
     fn work(&self, jobs: Receiver<Job>) {
         let mut monitors = Monitors::new();
-        let profiles = env::var_os("BALLISTA_DATA_DIR").map(|d| PathBuf::from(d).join("../../profiles.json"));
         let (mut used, mut polled) = (Instant::now(), Instant::now());
-        let mut saved = None; // when Ballista last wrote its profiles
         loop {
-            let visible = self.state().slots.values().any(|s| s.role != Role::Monitors);
-            let job = if visible { jobs.recv_timeout(TICK) } else { jobs.recv().map_err(Into::into) };
+            let pause = if used.elapsed() < ACTIVE { POLL } else { POLL_IDLE };
+            let job = jobs.recv_timeout(pause.saturating_sub(polled.elapsed()));
             // Keep going whatever a monitor answers.
             let done = catch_unwind(AssertUnwindSafe(|| match job {
                 Ok(job) => {
@@ -368,18 +424,10 @@ impl Plugin {
                     true
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    let written = profiles.as_ref().and_then(|p| fs::metadata(p).ok()?.modified().ok());
-                    if written != saved {
-                        saved = written; // maybe another plugin drew on our keys
-                        self.draw(None);
+                    if self.state().visible() && monitors.poll() {
+                        self.publish(&monitors);
                     }
-                    let pause = if used.elapsed() < ACTIVE { POLL } else { POLL_IDLE };
-                    if polled.elapsed() >= pause {
-                        polled = Instant::now();
-                        if monitors.poll() {
-                            self.publish(&monitors);
-                        }
-                    }
+                    polled = Instant::now();
                     true
                 }
                 Err(RecvTimeoutError::Disconnected) => false,
@@ -387,7 +435,12 @@ impl Plugin {
             match done {
                 Ok(true) => {}
                 Ok(false) => return,
-                Err(_) => self.state().scanning = false,
+                Err(_) => {
+                    let mut state = self.state();
+                    (state.scanning, state.checking) = (false, false);
+                    drop(state);
+                    polled = Instant::now();
+                }
             }
         }
     }
@@ -399,11 +452,17 @@ impl Plugin {
                     return;
                 }
                 self.state().scanning = true;
-                if asked {
-                    self.draw(None);
-                }
                 monitors.scan(asked);
-                self.state().scanning = false;
+                if asked {
+                    self.publish(monitors);
+                    for index in 0..monitors.items.len() {
+                        monitors.check_inputs(index);
+                    }
+                }
+                let mut state = self.state();
+                state.scanning = false;
+                state.checking &= !asked;
+                drop(state);
                 self.publish(monitors);
             }
             Job::Next { slot, monitor } => {
@@ -421,21 +480,14 @@ impl Plugin {
         state.monitors = monitors.items.clone();
         state.scanned = true;
         drop(state);
-        self.draw(None);
+        self.show();
     }
 }
 
 fn serve() -> ! {
     let (sender, receiver) = channel();
     let plugin = Arc::new(Plugin {
-        state: Mutex::new(State {
-            slots: BTreeMap::new(),
-            monitors: vec![],
-            scanned: false,
-            scanning: false,
-            status: vec!["Press to".into(), "set up".into()],
-            setting_up: false,
-        }),
+        state: Mutex::new(State::default()),
         drawing: Mutex::new(()),
         jobs: Mutex::new(sender),
     });
@@ -457,25 +509,83 @@ fn serve() -> ! {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let outcome = match args[..] {
-        [] => serve(),
-        ["--version"] => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+    match env::args().nth(1).as_deref() {
+        None => serve(),
+        Some("--version") => println!("{}", env!("CARGO_PKG_VERSION")),
+        Some("--check") => return if check::check() { ExitCode::SUCCESS } else { ExitCode::FAILURE },
+        Some(_) => {
+            println!("Started by Ballista. Use --check to test the requirements.");
+            return ExitCode::FAILURE;
         }
-        ["--check"] => return if setup::check() { ExitCode::SUCCESS } else { ExitCode::FAILURE },
-        // The next two are run by the plugin itself.
-        ["--convert", pid] if pid.parse::<u32>().is_ok() => setup::restart_with_folder(pid.parse().unwrap()),
-        ["--convert-service"] => setup::restart_service(),
-        _ => Err("Started by Ballista. Use --check to test the requirements.".into()),
-    };
-    match outcome {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(problem) => {
-            println!("{problem}");
-            ExitCode::FAILURE
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Monitors as "maker/serial/connector".
+    fn state(monitors: &[&str], slots: &[(&str, Option<&str>)]) -> State {
+        let monitors = monitors.iter().map(|key| Monitor::example(key)).collect();
+        let slots = slots.iter().map(|(name, picked)| {
+            let settings = picked.map(|p| json!({"monitor": p, "monitor_name": "Old"})).unwrap_or(json!({}));
+            (name.to_string(), Slot { size: 96, settings: settings.as_object().unwrap().clone(), offered: vec![] })
+        });
+        State { slots: slots.collect(), monitors, scanned: true, ..Default::default() }
+    }
+
+    fn shown(state: &State, slot: &str) -> String {
+        match state.target(slot) {
+            Some(Target::Monitor(m)) => m.key.clone(),
+            Some(Target::Missing(name)) => format!("missing {name}"),
+            None => "none".into(),
         }
+    }
+
+    #[test]
+    fn automatic_keys_share_out_the_monitors() {
+        let s = state(&["A/1/x", "B/2/y", "C/3/z"], &[("d::key_10", None), ("d::key_2", None), ("d::key_9", None),
+                      ("d::key_11", None), ("e::key_0", None), ("d::key_5::multi_a", None)]);
+        let got = ["d::key_2", "d::key_9", "d::key_10", "d::key_11", "e::key_0", "d::key_5::multi_a"].map(|k| shown(&s, k));
+        assert_eq!(got, ["A/1/x", "B/2/y", "C/3/z", "none", "A/1/x", "A/1/x"]);
+    }
+
+    #[test]
+    fn automatic_keys_skip_picked_monitors() {
+        let s = state(&["A/1/x", "B/2/y"], &[("d::key_0", None), ("d::key_1", Some("A/1/x")), ("d::key_2", None)]);
+        assert_eq!(["d::key_0", "d::key_1", "d::key_2"].map(|k| shown(&s, k)), ["B/2/y", "A/1/x", "none"]);
+    }
+
+    #[test]
+    fn picked_monitor_is_found_again() {
+        let pick = |monitors: &[&str], key| shown(&state(monitors, &[("d::key_0", Some(key))]), "d::key_0");
+        assert_eq!(pick(&["A/1/x", "B/2/y"], "B/2/y"), "B/2/y");
+        assert_eq!(pick(&["A/1/x", "B/2/z"], "B/2/y"), "B/2/z"); // other port
+        assert_eq!(pick(&["A/1/x"], "B/2/y"), "missing Old");
+        assert_eq!(pick(&["B//x"], "B//y"), "missing Old"); // maybe its twin
+        assert_eq!(pick(&["B/0/x", "B/0/z"], "B/0/y"), "missing Old");
+    }
+
+    #[test]
+    fn settings_rows() {
+        let mut s = state(&["A/1/x", "B/2/y"], &[("d::key_0", Some("B/2/y")), ("d::key_1", Some("C/3/z")), ("d::key_2", None)]);
+        let row = |s: &mut State, k| s.rows(k).unwrap()[0].clone();
+        let first = row(&mut s, "d::key_0");
+        assert_eq!((first["selected"].as_u64(), first["options"].as_array().unwrap().len()), (Some(2), 3));
+        let gone = row(&mut s, "d::key_1");
+        assert_eq!((gone["selected"].as_u64(), &gone["options"][3]), (Some(3), &json!("Old, not connected")));
+        assert_eq!(s.slots["d::key_1"].offered[2].0, "C/3/z");
+        assert_eq!(row(&mut s, "d::key_2")["selected"], 0);
+        assert!(s.rows("d::key_9").is_none());
+    }
+
+    #[test]
+    fn devices() {
+        let mut s = state(&[], &[("usb:A::key_0", None)]);
+        assert!(s.visible());
+        s.asleep.insert("usb:A".into());
+        assert!(!s.visible());
+        assert!(on_device("usb:A::key_0", "usb:A") && !on_device("usb:AB::key_0", "usb:A"));
     }
 }

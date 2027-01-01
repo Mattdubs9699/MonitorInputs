@@ -85,10 +85,6 @@ impl Key {
         }
     }
 
-    fn polygon(&mut self, points: &[(f32, f32)], color: u32) {
-        self.fill(line(points, true), color);
-    }
-
     /// A monitor on its stand, `top` to `bottom` being the screen.
     fn monitor(&mut self, top: f32, bottom: f32, foot: f32, color: u32) {
         let (l, r, t, b, c) = (28.5, 67.5, top + 1.5, bottom - 1.5, 2.5);
@@ -147,17 +143,14 @@ fn short(name: &str) -> String {
     name.replace("DisplayPort", "DP")
 }
 
-pub fn blank(size: u32) -> Vec<u8> {
-    Key::new(size).png()
-}
-
 pub fn searching(size: u32) -> Vec<u8> {
     let mut key = Key::new(size);
     key.text(48.0, "...", 24.0, 88.0, GREY);
     key.png()
 }
 
-pub fn name(size: u32, m: &Monitor) -> Vec<u8> {
+/// The key for one monitor: maker, place and current input.
+pub fn monitor(size: u32, m: &Monitor) -> Vec<u8> {
     let mut key = Key::new(size);
     let (live, accent) = if m.present { (WHITE, BLUE) } else { (GREY, GREY) };
     key.monitor(6.0, 32.0, 39.0, accent);
@@ -170,48 +163,11 @@ pub fn name(size: u32, m: &Monitor) -> Vec<u8> {
     key.png()
 }
 
-pub fn next(size: u32, m: &Monitor) -> Vec<u8> {
+/// The chosen monitor is not connected, or there is none left for this key.
+pub fn missing(size: u32, name: &str) -> Vec<u8> {
     let mut key = Key::new(size);
-    let usable = m.inputs.len() > 1;
-    let (live, accent) = match (usable, m.present) {
-        (true, true) => (WHITE, BLUE),
-        (true, false) => (GREY, GREY),
-        (false, _) => (GREY, DARK),
-    };
-    key.polygon(&[(38.0, 14.0), (62.0, 32.0), (38.0, 50.0)], accent);
-    key.text(64.0, "Next", 15.0, 90.0, live);
-    if !usable {
-        key.text(82.0, "no other input", 13.0, 90.0, GREY);
-    } else if m.input_name(m.current).is_some()
-        && let Some((_, target)) = m.next()
-    {
-        key.text(82.0, &short(target), 13.0, 90.0, LIGHT);
-    }
-    key.png()
-}
-
-pub fn rescan(size: u32, busy: bool) -> Vec<u8> {
-    let mut key = Key::new(size);
-    let color = if busy { GREY } else { BLUE };
-    let arc: Vec<_> = (20..=310)
-        .step_by(5)
-        .map(|a| (a as f32).to_radians())
-        .map(|a| (48.0 + 15.5 * a.cos(), 32.0 + 15.5 * a.sin()))
-        .collect();
-    key.stroke(line(&arc, false), 5.0, color);
-    key.polygon(&[(55.0, 26.0), (69.0, 27.0), (65.0, 12.0)], color);
-    let (label, color) = if busy { ("Scanning", GREY) } else { ("Rescan", WHITE) };
-    key.text(72.0, label, 15.0, 90.0, color);
-    key.png()
-}
-
-/// The key to press once after installing.
-pub fn setup(size: u32, status: &[String]) -> Vec<u8> {
-    let mut key = Key::new(size);
-    key.monitor(8.0, 36.0, 44.0, BLUE);
-    key.text(59.0, "Monitors", 16.0, 90.0, WHITE);
-    for (i, text) in status.iter().take(2).enumerate() {
-        key.text(75.0 + 13.0 * i as f32, text, 12.0, 92.0, LIGHT);
-    }
+    key.monitor(6.0, 32.0, 39.0, DARK);
+    key.text(54.0, name, 16.0, 90.0, GREY);
+    key.text(74.0, "not connected", 13.0, 90.0, GREY);
     key.png()
 }

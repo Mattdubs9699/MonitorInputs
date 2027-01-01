@@ -1,7 +1,7 @@
 {
   "id": "com_mattdubs9699_MonitorInputs",
   "name": "Monitor Inputs",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "Mattdubs9699",
   "license": "MIT",
   "runtime": "ballista",
@@ -13,14 +13,14 @@
   "icon": "assets/icon.png",
   "thumbnail": "assets/thumbnail.png",
   "short_description": "Switch every monitor's input from your Stream Deck.",
-  "description": "Cycle monitor inputs over DDC/CI, one key column per detected monitor.",
+  "description": "Cycle monitor inputs over DDC/CI, one key per monitor. For 64-bit PCs (x86_64).",
   "tags": ["Utility", "Monitor", "DDC/CI", "Native Rust"],
   "surfaces": ["keys"],
   "actions": [
     {
-      "id": "com_mattdubs9699_MonitorInputs::Monitors",
-      "name": "Monitors",
-      "description": "Folder with every monitor and its inputs; press it once to set up",
+      "id": "com_mattdubs9699_MonitorInputs::SwitchInput",
+      "name": "Switch Input",
+      "description": "Shows a monitor's current input; press to switch to the next one",
       "icon": "video-display-symbolic",
       "surfaces": ["keys"],
       "show_labels": false

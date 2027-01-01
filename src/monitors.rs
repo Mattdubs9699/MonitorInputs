@@ -19,6 +19,13 @@ const VENDORS: [(&str, &str); 21] = [
     ("IVM", "iiyama"), ("ENC", "Eizo"), ("SNY", "Sony"), ("APP", "Apple"), ("XMI", "Xiaomi"),
     ("MSI", "MSI"), ("AOC", "AOC"),
 ];
+/// What may look different while a monitor shows another device: its input, signal
+/// frequencies and size, and a few undocumented values.
+const SIGNS: [&str; 11] = ["60", "AC", "AE", "22", "32", "72", "A7", "BE", "D6", "E0", "E9"];
+/// How long an input gets to show a picture. Monitors leave an empty one after 5-10 s.
+const TRIAL: Duration = Duration::from_secs(14);
+/// A monitor that reports its input has switched by then, or never will.
+const REACTION: Duration = Duration::from_secs(5);
 /// Order of a monitor whose position is not known (yet).
 const NOWHERE: usize = 99;
 
@@ -39,7 +46,7 @@ fn maker(code: &str) -> String {
         .unwrap_or_else(|| code.to_string())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Monitor {
     pub connector: String,
     pub vendor: String,
@@ -48,7 +55,8 @@ pub struct Monitor {
     pub place: String,
     /// Tells monitors apart, also between runs.
     pub key: String,
-    /// The inputs we cycle through, in the monitor's own order.
+    /// The inputs we cycle through, in the monitor's own order: the ones that
+    /// showed a picture at the last Rescan.
     pub inputs: Vec<(u8, String)>,
     pub current: Option<u8>,
     /// True when the monitor itself reported `current`.
@@ -57,21 +65,35 @@ pub struct Monitor {
     bus: String,
     order: usize,
     all_inputs: Vec<(u8, String)>,
+    /// `all_inputs` without the ones the user ruled out.
+    allowed: Vec<(u8, String)>,
     switched: bool,
 }
 
 impl Monitor {
-    fn name(&self) -> String {
+    /// From "maker/serial/connector".
+    #[cfg(test)]
+    pub fn example(key: &str) -> Monitor {
+        let parts: Vec<_> = key.split('/').collect();
+        let text = format!("Display 1\n /dev/i2c-1\n DRM connector: card1-{}\n Monitor: {}::{}", parts[2], parts[0], parts[1]);
+        parse_detect(&text).remove(0)
+    }
+
+    pub fn name(&self) -> String {
+        // Some models already start with the maker ("Dell AW2725DM").
+        if self.model.to_lowercase().starts_with(&format!("{} ", self.vendor.to_lowercase())) {
+            return self.model.clone();
+        }
         format!("{} {}", self.vendor, self.model).trim().to_string()
     }
 
-    fn title(&self) -> String {
+    pub fn title(&self) -> String {
         let place = if self.place.is_empty() { &self.connector } else { &self.place };
         format!("{} ({place})", self.name())
     }
 
     pub fn input_name(&self, value: Option<u8>) -> Option<&str> {
-        self.inputs.iter().find(|(v, _)| Some(*v) == value).map(|(_, n)| n.as_str())
+        self.all_inputs.iter().find(|(v, _)| Some(*v) == value).map(|(_, n)| n.as_str())
     }
 
     /// The input after the current one, wrapping around.
@@ -94,15 +116,95 @@ impl Monitor {
         // set, else the first one matching the PC's own cable type.
         if self.input_name(self.current).is_none() {
             let saved = last.get(&self.key).and_then(Value::as_u64).and_then(|v| u8::try_from(v).ok());
-            let kind = match self.connector.split('-').next() {
-                Some(kind) if !kind.starts_with("DP") => kind,
-                _ => "DisplayPort",
-            };
-            self.current = saved
-                .filter(|v| self.input_name(Some(*v)).is_some())
-                .or_else(|| self.inputs.iter().find(|(_, n)| n.starts_with(kind)).map(|(v, _)| *v));
+            self.current = saved.filter(|v| self.input_name(Some(*v)).is_some()).or_else(|| self.likely_input());
         }
     }
+
+    /// The first input matching the PC's own cable type.
+    fn likely_input(&self) -> Option<u8> {
+        let kind = match self.connector.split('-').next() {
+            Some(kind) if !kind.starts_with("DP") => kind,
+            _ => "DisplayPort",
+        };
+        self.allowed.iter().find(|(_, n)| n.starts_with(kind)).map(|(v, _)| *v)
+    }
+
+    /// Offers the inputs in `live`, or only the current one before any Rescan.
+    fn offer(&mut self, live: Option<&Value>) {
+        let live: Vec<u64> = live.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+        let listed = |list: &[(u8, String)], keep: &dyn Fn(u8) -> bool| -> Vec<(u8, String)> {
+            list.iter().filter(|(v, _)| keep(*v)).cloned().collect()
+        };
+        self.inputs = listed(&self.allowed, &|v| live.contains(&v.into()));
+        if self.inputs.is_empty() {
+            let now = if self.known { self.current } else { self.likely_input().or(self.current) };
+            self.inputs = listed(&self.all_inputs, &|v| Some(v) == now);
+        }
+        if !self.known && !self.inputs.iter().any(|(v, _)| Some(*v) == self.current) {
+            self.current = self.inputs.first().map(|(v, _)| *v);
+        }
+    }
+
+    fn set_input(&self, value: u8) -> bool {
+        run(&["ddcutil", "--bus", &self.bus, "--noverify", "setvcp", "60", &format!("0x{value:02x}")]).0
+    }
+
+    /// Reads the SIGNS; None when the monitor does not answer.
+    fn look(&self) -> Option<Vec<String>> {
+        let signs = if self.known { &SIGNS[..1] } else { &SIGNS[..] };
+        let read = |sign: &&str| {
+            let (ok, text) = run(&["ddcutil", "--bus", &self.bus, "getvcp", sign, "--terse"]);
+            if ok { text.trim().to_string() } else { String::new() }
+        };
+        let first = read(&signs[0]);
+        if first.is_empty() {
+            return None;
+        }
+        Some([first].into_iter().chain(signs[1..].iter().map(read)).collect())
+    }
+
+    /// Switches to an input and watches whether the monitor stays there.
+    fn try_input(&self, value: u8, name: &str, home: &[String], steady: &[bool]) -> Trial {
+        if !self.set_input(value) {
+            return Trial::Silent;
+        }
+        let differs = |now: &[String]| -> Vec<String> {
+            let pairs = home.iter().zip(now).zip(steady);
+            pairs.filter(|((a, b), steady)| **steady && a != b && !b.is_empty()).map(|((a, b), _)| format!("{a} -> {b}")).collect()
+        };
+        let start = Instant::now();
+        let (mut seen, mut before, mut last) = (false, None, Trial::Empty);
+        while start.elapsed() < TRIAL {
+            sleep(Duration::from_millis(500));
+            let now = self.look().map(|now| differs(&now));
+            if before.as_ref() != Some(&now) {
+                let text = match &now {
+                    None => "no answer".into(),
+                    Some(d) if d.is_empty() => "same as before".into(),
+                    Some(d) => d.join(", "),
+                };
+                log!("{}: {name} after {:.1} s: {text}", self.title(), start.elapsed().as_secs_f32());
+            }
+            last = match &now {
+                None => Trial::Silent,
+                Some(d) if !d.is_empty() => Trial::Live,
+                Some(_) if seen || (self.known && start.elapsed() > REACTION) => return Trial::Empty, // went back
+                Some(_) => Trial::Empty,
+            };
+            seen |= last != Trial::Empty;
+            before = Some(now);
+        }
+        last
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trial {
+    Live,
+    /// The monitor went back by itself, or nothing about it changed.
+    Empty,
+    /// It stopped answering and did not come back.
+    Silent,
 }
 
 /// Reads `ddcutil detect --terse`.
@@ -140,6 +242,7 @@ fn parse_detect(text: &str) -> Vec<Monitor> {
             bus,
             order: NOWHERE,
             all_inputs: vec![],
+            allowed: vec![],
             switched: false,
         };
         monitor.key = format!("{}/{serial}/{connector}", monitor.name());
@@ -211,13 +314,65 @@ pub struct Monitors {
     pub scanned: Option<Instant>,
     /// The last input we set, by monitor key.
     last: Map<String, Value>,
+    /// The inputs that showed a picture at the last Rescan, by monitor key.
+    live: Map<String, Value>,
+}
+
+fn load(name: &str) -> Map<String, Value> {
+    fs::read(data_dir().join(name)).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
+}
+
+fn save(name: &str, map: &Map<String, Value>) {
+    if let Err(e) = fs::write(data_dir().join(name), Value::Object(map.clone()).to_string()) {
+        log!("cannot save {name}: {e}");
+    }
 }
 
 impl Monitors {
     pub fn new() -> Self {
-        let last = fs::read(data_dir().join("last_inputs.json")).ok();
-        let last = last.and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default();
-        Monitors { items: vec![], scanned: None, last }
+        Monitors { items: vec![], scanned: None, last: load("last_inputs.json"), live: load("live_inputs.json") }
+    }
+
+    /// Tries every input of one monitor and keeps those that show a picture. The
+    /// screen goes dark meanwhile.
+    pub fn check_inputs(&mut self, index: usize) {
+        let Some(m) = self.items.get_mut(index).filter(|m| m.present && m.allowed.len() > 1) else {
+            return;
+        };
+        let start = if m.known { m.current } else { m.likely_input().or(m.current) };
+        let Some(start) = start else {
+            return;
+        };
+        if !m.known {
+            m.set_input(start); // it may be showing something else
+            sleep(Duration::from_secs(4));
+        }
+        let Some(home) = m.look() else {
+            log!("{}: not answering, inputs not checked", m.title());
+            return;
+        };
+        sleep(Duration::from_secs(1));
+        let steady: Vec<bool> = m.look().map(|again| home.iter().zip(&again).map(|(a, b)| a == b).collect()).unwrap_or_default();
+        let mut live = vec![start];
+        for (value, name) in m.allowed.clone().into_iter().filter(|(v, _)| *v != start) {
+            let result = m.try_input(value, &name, &home, &steady);
+            log!("{}: {name} is {result:?}", m.title());
+            if result != Trial::Empty {
+                live.push(value);
+            }
+            let back = m.set_input(start);
+            sleep(Duration::from_secs(if result == Trial::Empty { 1 } else { 4 }));
+            if !back || (result != Trial::Empty && m.look().is_none()) {
+                log!("{}: cannot be switched back from {name}, stopped checking", m.title());
+                break;
+            }
+        }
+        m.current = Some(start);
+        self.last.insert(m.key.clone(), start.into());
+        self.live.insert(m.key.clone(), live.into());
+        m.offer(self.live.get(&m.key));
+        save("last_inputs.json", &self.last);
+        save("live_inputs.json", &self.live);
     }
 
     /// Detects monitors. `asked` is true when the user pressed a key for it.
@@ -257,12 +412,13 @@ impl Monitors {
                 m.all_inputs = parse_inputs(&run(&["ddcutil", "--bus", &m.bus, "capabilities"]).1);
             }
             let wanted = in_use.get(&m.name());
-            m.inputs = m.all_inputs.clone();
-            m.inputs.retain(|(_, name)| wanted.is_some_and(|w| w.contains(name)));
-            if m.inputs.is_empty() {
-                m.inputs = m.all_inputs.clone();
+            m.allowed = m.all_inputs.clone();
+            m.allowed.retain(|(_, name)| wanted.is_some_and(|w| w.contains(name)));
+            if m.allowed.is_empty() {
+                m.allowed = m.all_inputs.clone();
             }
             m.read_current(&self.last);
+            m.offer(self.live.get(&m.key));
         }
         // The desktop closes the gap while a monitor is away, so keep the places
         // everyone had, unless a new monitor needs one.
@@ -320,16 +476,12 @@ impl Monitors {
             return false;
         };
         log!("{}: switching to {name} (0x{value:02x})", m.title());
-        let hex = format!("0x{value:02x}");
-        if !run(&["ddcutil", "--bus", &m.bus, "--noverify", "setvcp", "60", &hex]).0 {
+        if !m.set_input(value) {
             return false;
         }
         (m.current, m.switched) = (Some(value), true);
         self.last.insert(m.key.clone(), value.into());
-        let text = Value::Object(self.last.clone()).to_string();
-        if let Err(e) = fs::write(data_dir().join("last_inputs.json"), text) {
-            log!("cannot save state: {e}");
-        }
+        save("last_inputs.json", &self.last);
         true
     }
 }
@@ -350,6 +502,13 @@ mod tests {
     }
 
     #[test]
+    fn maker_is_not_repeated() {
+        assert_eq!(Monitor::example("DEL/1/DP-1").name(), "Dell");
+        let named = |model: &str| Monitor { model: model.into(), ..Monitor::example("DEL/1/DP-1") }.name();
+        assert_eq!([named("Dell AW2725DM"), named("U2720Q")], ["Dell AW2725DM", "Dell U2720Q"]);
+    }
+
+    #[test]
     fn capabilities_output() {
         let text = String::from_utf8_lossy(
             b"VCP Features:\n   Feature: 10 (Brightness)\n   Feature: 60 (Input Source)\n      Values:\n         \
@@ -367,6 +526,25 @@ mod tests {
         assert_eq!(parse_current("VCP 60 SNC x0f\n"), Some(0x0f));
         assert_eq!(parse_current("VCP 60 SNC x"), None);
         assert_eq!(parse_current("VCP 60 ERR"), None);
+    }
+
+    #[test]
+    fn offers_live_inputs() {
+        let mut m = Monitor::example("KTC/1/DP-2");
+        m.all_inputs = vec![(17, "HDMI-1".into()), (18, "HDMI-2".into()), (15, "DisplayPort-1".into())];
+        m.allowed = m.all_inputs.clone();
+        let offered = |m: &mut Monitor, live: Option<Value>| {
+            m.offer(live.as_ref());
+            m.inputs.iter().map(|(v, _)| *v).collect::<Vec<_>>()
+        };
+        assert_eq!(offered(&mut m, None), [15]);
+        assert_eq!(m.current, Some(15));
+        assert_eq!(offered(&mut m, Some(vec![15, 17].into())), [17, 15]);
+        assert_eq!(m.next().unwrap().0, 17);
+        assert_eq!(offered(&mut m, Some(vec![99].into())), [15]);
+        (m.known, m.current) = (true, Some(18)); // shown by its own buttons
+        assert_eq!(offered(&mut m, Some(vec![15, 17].into())), [17, 15]);
+        assert_eq!(m.input_name(m.current), Some("HDMI-2"));
     }
 
     #[test]
