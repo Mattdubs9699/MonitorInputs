@@ -242,7 +242,7 @@ impl State {
                 names.join(", ") + only
             }
             Some(Target::Missing(_)) => "This monitor is not connected".into(),
-            None if self.monitors.is_empty() => "No monitor found".into(),
+            None if self.monitors.is_empty() => check::problem().unwrap_or("No monitor found").into(),
             None => "Every monitor already has a key".into(),
         };
         let busy = self.scanning || self.checking;

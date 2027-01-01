@@ -17,6 +17,20 @@ fn accessible(path: &Path, mode: libc::c_int) -> bool {
     std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), mode) } == 0)
 }
 
+fn i2c_access() -> bool {
+    let buses = fs::read_dir("/dev").into_iter().flatten().flatten().map(|e| e.path());
+    let mut buses = buses.filter(|p| p.to_string_lossy().starts_with("/dev/i2c-"));
+    buses.any(|p| accessible(&p, libc::R_OK | libc::W_OK))
+}
+
+/// Why no monitor can be found, if something is missing on this computer.
+pub fn problem() -> Option<&'static str> {
+    if in_path("ddcutil").is_none() {
+        return Some("The ddcutil command is not installed (ddcui alone is not enough)");
+    }
+    (!i2c_access()).then_some("No access to /dev/i2c-*: see \"You need\" in the README")
+}
+
 /// Reports anything that would stop the plugin from working.
 pub fn check() -> bool {
     if in_path("ddcutil").is_none() {
@@ -24,9 +38,7 @@ pub fn check() -> bool {
         return false;
     }
     println!("ok    ddcutil");
-    let buses = fs::read_dir("/dev").into_iter().flatten().flatten().map(|e| e.path());
-    let mut buses = buses.filter(|p| p.to_string_lossy().starts_with("/dev/i2c-"));
-    let access = buses.any(|p| accessible(&p, libc::R_OK | libc::W_OK));
+    let access = i2c_access();
     if !access {
         println!("FAIL  no access to /dev/i2c-*: load i2c-dev and join the i2c group (see README)");
     }

@@ -1,6 +1,6 @@
 # Monitor Inputs for Ballista
 
-**Plugin version:** 2.1.0 · **Ballista:** for 0.6.0
+**Plugin version:** 2.1.1 · **Ballista:** for 0.6.0
 
 Switch monitor inputs from a Stream Deck. Each **Switch Input** key shows one
 monitor: its maker, location and current input. Press it to switch that monitor

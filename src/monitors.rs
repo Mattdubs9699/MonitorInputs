@@ -76,7 +76,7 @@ impl Monitor {
     pub fn example(key: &str) -> Monitor {
         let parts: Vec<_> = key.split('/').collect();
         let text = format!("Display 1\n /dev/i2c-1\n DRM connector: card1-{}\n Monitor: {}::{}", parts[2], parts[0], parts[1]);
-        parse_detect(&text).remove(0)
+        parse_detect(&text, |_| None).remove(0)
     }
 
     pub fn name(&self) -> String {
@@ -207,8 +207,9 @@ enum Trial {
     Silent,
 }
 
-/// Reads `ddcutil detect --terse`.
-fn parse_detect(text: &str) -> Vec<Monitor> {
+/// Reads `ddcutil detect --terse`. Before 1.3 it never prints the connector, and
+/// later versions leave it out when they cannot tell; `connector_of` gets the bus then.
+fn parse_detect(text: &str, connector_of: impl Fn(&str) -> Option<String>) -> Vec<Monitor> {
     let mut found: Vec<Monitor> = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     for block in lines.split(|l| l.trim().is_empty()) {
@@ -218,22 +219,23 @@ fn parse_detect(text: &str) -> Vec<Monitor> {
         let after = |label: &str| block.iter().find_map(|l| Some(l.split_once(label)?.1.trim()));
         let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).collect::<String>();
         let bus = after("/dev/i2c-").map(digits).filter(|b| !b.is_empty());
-        let connector = after("DRM connector:").and_then(|c| c.split_whitespace().next());
+        let connector = after("DRM connector:").and_then(|c| c.split_whitespace().next()).filter(|c| c.contains('-'));
         let mut parts = after("Monitor:").unwrap_or_default().splitn(3, ':').map(str::trim);
-        let (Some(bus), Some(connector), Some(code), Some(model), Some(serial)) =
-            (bus, connector, parts.next(), parts.next(), parts.next())
+        let (Some(bus), Some(code), Some(model), Some(serial)) =
+            (bus, parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
-        let connector = match connector.split_once('-') {
-            Some((card, name)) if card.strip_prefix("card").is_some_and(|n| n.parse::<u32>().is_ok()) => name,
-            _ => connector,
+        let connector = match connector.map(|c| (c, c.split_once('-'))) {
+            Some((_, Some((card, name)))) if card.strip_prefix("card").is_some_and(|n| n.parse::<u32>().is_ok()) => name.into(),
+            Some((name, _)) => name.to_string(),
+            None => connector_of(&bus).unwrap_or_else(|| format!("i2c-{bus}")),
         };
         let mut monitor = Monitor {
-            connector: connector.to_string(),
+            connector: connector.clone(),
             vendor: maker(code),
             model: model.to_string(),
-            place: connector.to_string(),
+            place: connector.clone(),
             key: String::new(),
             inputs: vec![],
             current: None,
@@ -275,7 +277,16 @@ fn parse_current(text: &str) -> Option<u8> {
 
 fn detect() -> (bool, Vec<Monitor>) {
     let (ok, text) = run(&["ddcutil", "detect", "--terse"]);
-    (ok, if ok { parse_detect(&text) } else { vec![] })
+    (ok, if ok { parse_detect(&text, connector_of) } else { vec![] })
+}
+
+/// The connector an I2C bus belongs to, as far as the graphics driver tells.
+fn connector_of(bus: &str) -> Option<String> {
+    let device = format!("i2c-{bus}");
+    let all = screens::connectors();
+    let own = all.iter().find(|(_, folder)| folder.join(&device).exists());
+    let linked = || all.iter().find(|(_, folder)| fs::canonicalize(folder.join("ddc")).is_ok_and(|p| p.ends_with(&device)));
+    own.or_else(linked).map(|(name, _)| name.clone())
 }
 
 /// Connectors with a cable attached, leaving out laptop panels (no DDC/CI).
@@ -496,9 +507,19 @@ mod tests {
                     Monitor:          ACR:KA242Y:123\n\nInvalid display\n   I2C bus: /dev/i2c-4\n   \
                     DRM connector: card1-DP-9\n   Monitor: X:Y:Z\n   \nDisplay 2\n   I2C bus:  /dev/i2c-11\n   \
                     DRM connector:    card0-DP-2\n   Monitor:          SKG:H32S17:\n";
-        let found = parse_detect(text);
+        let found = parse_detect(text, |_| None);
         let got: Vec<_> = found.iter().map(|m| (m.key.as_str(), m.bus.as_str())).collect();
         assert_eq!(got, [("Acer KA242Y/123/HDMI-A-1", "9"), ("KTC H32S17//DP-2", "11")]);
+    }
+
+    #[test]
+    fn detect_output_without_connector() {
+        // ddcutil 1.2.2 (Linux Mint 21)
+        let text = "Display 1\n   I2C bus:  /dev/i2c-4\n   Monitor:             LEN:T2324pA:V1234\n\n\
+                    Display 2\n   I2C bus:  /dev/i2c-5\n   Monitor:             LEN:T2324pA:V5678\n";
+        let found = parse_detect(text, |bus| (bus == "4").then(|| "HDMI-A-1".into()));
+        let got: Vec<_> = found.iter().map(|m| (m.key.as_str(), m.bus.as_str())).collect();
+        assert_eq!(got, [("Lenovo T2324pA/V1234/HDMI-A-1", "4"), ("Lenovo T2324pA/V5678/i2c-5", "5")]);
     }
 
     #[test]
@@ -549,7 +570,7 @@ mod tests {
 
     #[test]
     fn next_input_wraps() {
-        let mut m = parse_detect("Display 1\n /dev/i2c-1\n DRM connector: card1-DP-1\n Monitor: DEL:U27:1").remove(0);
+        let mut m = parse_detect("Display 1\n /dev/i2c-1\n DRM connector: card1-DP-1\n Monitor: DEL:U27:1", |_| None).remove(0);
         assert_eq!(m.next(), None);
         m.inputs = vec![(1, "a".into()), (2, "b".into())];
         assert_eq!(m.next().unwrap().0, 1);
